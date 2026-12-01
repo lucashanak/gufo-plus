@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <ranges>
@@ -40,6 +41,8 @@
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/openai_chat.hpp"
+#include "src/cli/serve/rerank_api.hpp"
+#include "src/cli/serve/rerank_service.hpp"
 #include "src/cli/serve/responses_logprobs.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/sdapi.hpp"
@@ -313,9 +316,12 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
     const auto* value = body.find(field);
     if (value == nullptr)
       continue;
+    // As on Chat Completions, an explicit null leaves the flag unset, which
+    // these endpoints serve as false.
+    if (value->is_null())
+      continue;
     if (field == "stream" && allowances.stream) {
-      // As on Chat Completions, null leaves streaming off.
-      if (!value->is_null() && !value->is_bool())
+      if (!value->is_bool())
         return InvalidCompatibilityRequest("'stream' must be a boolean");
       continue;
     }
@@ -407,7 +413,8 @@ HttpResponse ListModels(TextGenerationBackend* backend,
                         const TtsService* tts, const AsrService* asr,
                         const ImageService* images,
                         const EmbeddingService* embeddings,
-                        const DecisionService* decisions) {
+                        const DecisionService* decisions,
+                        const RerankService* rerank) {
   json::Value resp = json::Value::object();
   resp["object"] = "list";
   json::Value data = json::Value::array();
@@ -505,6 +512,18 @@ HttpResponse ListModels(TextGenerationBackend* backend,
       model["created"] = Now();
       model["owned_by"] = "operator-supplied-gemma";
       model["capability"] = "embedding";
+      data.push_back(std::move(model));
+    }
+  }
+  if (rerank != nullptr && rerank->ready()) {
+    for (const auto& id :
+         ServedIds(rerank->model_id(), rerank->model_aliases())) {
+      json::Value model = json::Value::object();
+      model["id"] = id;
+      model["object"] = "model";
+      model["created"] = Now();
+      model["owned_by"] = "gufo";
+      model["capability"] = "rerank";
       data.push_back(std::move(model));
     }
   }
@@ -867,9 +886,9 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
   return CreateAnthropicMessage(
       req, b, decoded.chat, decoded.max_tokens.value_or(0), decoded.sampling,
       decoded.stream, decoded.model ? *decoded.model : b.model_id());
-} catch (const PromptTooLong& error) {
-  // Anthropic's wording: Claude Code compacts the conversation when it sees
-  // it, instead of failing the turn.
+} catch (const core::PromptTooLong& error) {
+  // Anthropic's wording, which Claude Code answers by compacting the
+  // conversation instead of failing the turn.
   const auto message = "prompt is too long: " + std::to_string(error.tokens()) +
                        " tokens > " + std::to_string(error.maximum()) +
                        " maximum";
@@ -1156,144 +1175,55 @@ double KvCacheUsageRatio(const TextGenerationBackend& b) {
   return static_cast<double>(used) / static_cast<double>(capacity);
 }
 
-HttpResponse LlamaMetrics(const HttpRequest&, TextGenerationBackend& b) {
-  std::ostringstream out;
-  out << std::setprecision(std::numeric_limits<double>::max_digits10);
-  out << "# HELP gufo_device_lost_total Confirmed GPU context losses\n"
-      << "# TYPE gufo_device_lost_total counter\n"
-      << "gufo_device_lost_total "
-      << detail::DeviceLostTotal().load(std::memory_order_relaxed) << "\n";
-  out << "# HELP llamacpp:prompt_tokens_total Total prompt tokens processed, "
-         "excluding cache hits\n"
-      << "# TYPE llamacpp:prompt_tokens_total counter\n"
-      << "llamacpp:prompt_tokens_total "
-      << detail::TotalPromptTokens().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:prompt_tokens_cached_total Total prompt tokens "
-         "reused from cache\n"
-      << "# TYPE llamacpp:prompt_tokens_cached_total counter\n"
-      << "llamacpp:prompt_tokens_cached_total "
-      << detail::TotalCachedPromptTokens().load(std::memory_order_relaxed)
-      << "\n"
-      << "# HELP llamacpp:prompt_seconds_total Prompt process time\n"
-      << "# TYPE llamacpp:prompt_seconds_total counter\n"
-      << "llamacpp:prompt_seconds_total "
-      << detail::TotalPromptSeconds().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:tokens_predicted_total Total tokens generated\n"
-      << "# TYPE llamacpp:tokens_predicted_total counter\n"
-      << "llamacpp:tokens_predicted_total "
-      << detail::TotalGenTokens().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:tokens_predicted_seconds_total Predict process "
-         "time\n"
-      << "# TYPE llamacpp:tokens_predicted_seconds_total counter\n"
-      << "llamacpp:tokens_predicted_seconds_total "
-      << detail::TotalGenSeconds().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:n_tokens_max Largest observed n_tokens.\n"
-      << "# TYPE llamacpp:n_tokens_max counter\n"
-      << "llamacpp:n_tokens_max "
-      << detail::MaxSequenceTokens().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:spec_decode_num_drafts_total Total speculative "
-         "verification rounds\n"
-      << "# TYPE llamacpp:spec_decode_num_drafts_total counter\n"
-      << "llamacpp:spec_decode_num_drafts_total "
-      << detail::TotalDraftRounds().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:spec_decode_num_draft_tokens_total Total draft "
-         "tokens proposed\n"
-      << "# TYPE llamacpp:spec_decode_num_draft_tokens_total counter\n"
-      << "llamacpp:spec_decode_num_draft_tokens_total "
-      << detail::TotalDraftTokens().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:spec_decode_num_accepted_tokens_total Total draft "
-         "tokens accepted\n"
-      << "# TYPE llamacpp:spec_decode_num_accepted_tokens_total counter\n"
-      << "llamacpp:spec_decode_num_accepted_tokens_total "
-      << detail::TotalDraftAcceptedTokens().load(std::memory_order_relaxed)
-      << "\n"
-      << "# HELP gufo_spec_lookup_tokens_total Total prompt-lookup copies "
-         "proposed\n"
-      << "# TYPE gufo_spec_lookup_tokens_total counter\n"
-      << "gufo_spec_lookup_tokens_total "
-      << detail::TotalLookupTokens().load(std::memory_order_relaxed) << "\n"
-      << "# HELP gufo_spec_lookup_accepted_tokens_total Total prompt-lookup "
-         "copies accepted\n"
-      << "# TYPE gufo_spec_lookup_accepted_tokens_total counter\n"
-      << "gufo_spec_lookup_accepted_tokens_total "
-      << detail::TotalLookupAcceptedTokens().load(std::memory_order_relaxed)
-      << "\n"
-      << "# HELP llamacpp:prompt_tokens_seconds Prompt processing speed in "
-         "tokens per second\n"
-      << "# TYPE llamacpp:prompt_tokens_seconds gauge\n"
-      << "llamacpp:prompt_tokens_seconds "
-      << detail::LastPromptSpeed().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:predicted_tokens_seconds Generation speed in tokens "
-         "per second\n"
-      << "# TYPE llamacpp:predicted_tokens_seconds gauge\n"
-      << "llamacpp:predicted_tokens_seconds "
-      << detail::LastGenSpeed().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:requests_processing Number of admitted requests, "
-         "including cache preparation\n"
-      << "# TYPE llamacpp:requests_processing gauge\n"
-      << "llamacpp:requests_processing "
-      << detail::RequestsProcessing().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:requests_deferred Number of requests waiting for a "
-         "session\n"
-      << "# TYPE llamacpp:requests_deferred gauge\n"
-      << "llamacpp:requests_deferred "
-      << detail::RequestsDeferred().load(std::memory_order_relaxed) << "\n"
-      << "# HELP llamacpp:kv_cache_usage_ratio In-flight prompt and generated "
-         "tokens over sessions times context; excludes retained cache\n"
-      << "# TYPE llamacpp:kv_cache_usage_ratio gauge\n"
-      << "llamacpp:kv_cache_usage_ratio " << KvCacheUsageRatio(b) << "\n";
-  if (const auto shared = b.shared_state()) {
-    out << "# HELP gufo_shared_state_bytes Session state the configured "
-           "sessions share when they do not all fit at full context\n"
-        << "# TYPE gufo_shared_state_bytes gauge\n"
-        << "gufo_shared_state_bytes " << shared->shared_bytes << "\n"
-        << "# HELP gufo_shared_state_charged_bytes Shared session state "
-           "charged to sessions\n"
-        << "# TYPE gufo_shared_state_charged_bytes gauge\n"
-        << "gufo_shared_state_charged_bytes " << shared->charged_bytes << "\n"
-        << "# HELP gufo_shared_state_reclaimable_bytes Charged session state "
-           "held by idle sessions or mapped past a session's need\n"
-        << "# TYPE gufo_shared_state_reclaimable_bytes gauge\n"
-        << "gufo_shared_state_reclaimable_bytes " << shared->reclaimable_bytes
-        << "\n"
-        << "# HELP gufo_shared_state_max_prompt_tokens Longest prompt the "
-           "shared session state holds\n"
-        << "# TYPE gufo_shared_state_max_prompt_tokens gauge\n"
-        << "gufo_shared_state_max_prompt_tokens " << shared->max_prompt_tokens
-        << "\n"
-        << "# HELP gufo_shared_state_waits_total Requests that waited for "
-           "shared session state\n"
-        << "# TYPE gufo_shared_state_waits_total counter\n"
-        << "gufo_shared_state_waits_total " << shared->waits << "\n"
-        << "# HELP gufo_shared_state_pauses_total Decoding requests paused "
-           "until shared session state freed\n"
-        << "# TYPE gufo_shared_state_pauses_total counter\n"
-        << "gufo_shared_state_pauses_total " << shared->pauses << "\n"
-        << "# HELP gufo_shared_state_preemptions_total Requests stopped "
-           "with memory_pressure so others could continue\n"
-        << "# TYPE gufo_shared_state_preemptions_total counter\n"
-        << "gufo_shared_state_preemptions_total " << shared->preemptions
-        << "\n";
-  }
-  if (const auto budget = b.prompt_admission_budget()) {
-    out << "# HELP gufo_prompt_state_budget_bytes Host RAM prompt state may "
-           "claim before admission refuses\n"
-        << "# TYPE gufo_prompt_state_budget_bytes gauge\n"
-        << "gufo_prompt_state_budget_bytes " << budget->budget_bytes << "\n"
-        << "# HELP gufo_prompt_state_reserved_bytes Host prompt state charged "
-           "to in-flight requests\n"
-        << "# TYPE gufo_prompt_state_reserved_bytes gauge\n"
-        << "gufo_prompt_state_reserved_bytes " << budget->used_bytes << "\n"
-        << "# HELP gufo_prompt_state_available_bytes Remaining host prompt "
-           "state budget\n"
-        << "# TYPE gufo_prompt_state_available_bytes gauge\n"
-        << "gufo_prompt_state_available_bytes " << budget->available_bytes
-        << "\n";
-  }
+HttpResponse PrometheusText(std::string body) {
   return {.status = 200,
           .reason = "OK",
-          .body = out.str(),
+          .body = std::move(body),
           .headers = {{"Content-Type", "text/plain; version=0.0.4"}}};
+}
+
+HttpResponse LlamaMetrics(TextGenerationBackend& b) {
+  // The cells are process-global, so a concurrent scrape could Show or Set
+  // between this scrape's updates and its render.
+  static std::mutex scrape_mutex;
+  const std::lock_guard<std::mutex> lock(scrape_mutex);
+  TextMetrics& metrics = Metrics();
+  metrics.kv_cache_usage_ratio.Set(KvCacheUsageRatio(b));
+  const auto shared = b.shared_state();
+  metrics.shared_state.Show(shared.has_value());
+  if (shared) {
+    metrics.shared_state.bytes.Set(shared->shared_bytes);
+    metrics.shared_state.charged_bytes.Set(shared->charged_bytes);
+    metrics.shared_state.reclaimable_bytes.Set(shared->reclaimable_bytes);
+    metrics.shared_state.max_prompt_tokens.Set(shared->max_prompt_tokens);
+    metrics.shared_state.waits.Set(shared->waits);
+    metrics.shared_state.pauses.Set(shared->pauses);
+    metrics.shared_state.preemptions.Set(shared->preemptions);
+  }
+  const auto budget = b.prompt_admission_budget();
+  metrics.prompt_state.Show(budget.has_value());
+  if (budget) {
+    metrics.prompt_state.budget_bytes.Set(budget->budget_bytes);
+    metrics.prompt_state.reserved_bytes.Set(budget->used_bytes);
+    metrics.prompt_state.available_bytes.Set(budget->available_bytes);
+  }
+  return PrometheusText(metrics.registry.Render());
+}
+
+std::function<HttpResponse()> MetricsEndpoint(
+    const std::shared_ptr<TextGenerationBackend>& text,
+    const std::shared_ptr<EmbeddingService>& embeddings,
+    const std::shared_ptr<AsrService>& asr,
+    const std::shared_ptr<RerankService>& rerank) {
+  if (text != nullptr)
+    return [text] { return LlamaMetrics(*text); };
+  if (embeddings != nullptr)
+    return [embeddings] { return PrometheusText(embeddings->RenderMetrics()); };
+  if (asr != nullptr)
+    return [asr] { return PrometheusText(asr->RenderMetrics()); };
+  if (rerank != nullptr)
+    return [rerank] { return PrometheusText(rerank->RenderMetrics()); };
+  return {};
 }
 
 }  // namespace
@@ -1377,7 +1307,8 @@ HttpServer::HttpServer(std::string host, int port,
                        HttpServerOptions options,
                        std::shared_ptr<ImageService> images,
                        std::shared_ptr<EmbeddingService> embeddings,
-                       std::shared_ptr<DecisionService> decisions)
+                       std::shared_ptr<DecisionService> decisions,
+                       std::shared_ptr<RerankService> rerank)
     : host_(std::move(host)),
       port_(port),
       backend_(std::move(backend)),
@@ -1387,7 +1318,9 @@ HttpServer::HttpServer(std::string host, int port,
       images_(std::move(images)),
       embeddings_(std::move(embeddings)),
       decisions_(std::move(decisions)),
-      options_(std::move(options)) {
+      rerank_(std::move(rerank)),
+      options_(std::move(options)),
+      metrics_(MetricsEndpoint(backend_, embeddings_, asr_, rerank_)) {
   if (options_.max_request_body_bytes == 0 || options_.max_connections == 0) {
     throw std::invalid_argument("HTTP server limits must be positive");
   }
@@ -1426,6 +1359,8 @@ void HttpServer::register_routes() {
   add("POST", "/v1/rerank", NotImplemented);
   add("POST", "/v1/reranking", NotImplemented);
   add("POST", "/rerank", NotImplemented);
+  add("POST", "/reranking", NotImplemented);
+  add("POST", "/v2/rerank", NotImplemented);
   add("POST", "/infill", NotImplemented);
   add("POST", "/completion", LlamaCompletion);
   add("POST", "/apply-template", HandleApplyTemplate);
@@ -1433,8 +1368,6 @@ void HttpServer::register_routes() {
   add("GET", "/props", LlamaProps);
   add("GET", "/slots", LlamaSlots);
   add("GET", "/v1/slots", LlamaSlots);
-  add("GET", "/metrics", LlamaMetrics);
-  add("GET", "/v1/metrics", LlamaMetrics);
 
   // ---- sdapi ----
   add("POST", "/sdapi/v1/txt2img", NotImplemented);
@@ -1596,6 +1529,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
                        (tts_ != nullptr && tts_->ready()) ||
                        (asr_ != nullptr && asr_->ready()) ||
                        (embeddings_ != nullptr && embeddings_->ready()) ||
+                       (rerank_ != nullptr && rerank_->ready()) ||
                        images_ != nullptr || decisions_ != nullptr;
     if (!ready) {
       return Err(503, "Service Unavailable", "model service is not ready",
@@ -1611,6 +1545,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       body["model"] = tts_->model_id();
     } else if (embeddings_ != nullptr && embeddings_->ready()) {
       body["model"] = embeddings_->model_id();
+    } else if (rerank_ != nullptr && rerank_->ready()) {
+      body["model"] = rerank_->model_id();
     } else if (decisions_ != nullptr) {
       body["model"] = decisions_->model_id;
     } else if (images_ != nullptr) {
@@ -1623,7 +1559,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   if (req.method == "GET" &&
       (req.path == "/v1/models" || req.path == "/models")) {
     return ListModels(backend_.get(), video_jobs_.get(), tts_.get(), asr_.get(),
-                      images_.get(), embeddings_.get(), decisions_.get());
+                      images_.get(), embeddings_.get(), decisions_.get(),
+                      rerank_.get());
   }
   if (req.path == "/v1/systemone") {
     if (req.method != "POST")
@@ -1720,6 +1657,24 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       return DeviceLost();
     return response;
   }
+  // Likewise: without a rerank service the llama-server stubs below answer.
+  if (rerank_ != nullptr && IsRerankApiPath(req.path)) {
+    if (device_lost())
+      return DeviceLost();
+    if (!rerank_->ready()) {
+      return Err(503, "Service Unavailable", "rerank service is not ready",
+                 "server_error", "rerank_service_unavailable");
+    }
+    auto response = HandleRerankApiRequest(req, *rerank_);
+    // The request that finds the device lost runs the shutdown hook.
+    if (device_lost())
+      return DeviceLost();
+    return response;
+  }
+  if (metrics_ && req.method == "GET" &&
+      (req.path == "/metrics" || req.path == "/v1/metrics")) {
+    return metrics_();
+  }
   for (const auto& entry : routes_) {
     if (entry.first.first == req.method && entry.first.second == req.path) {
       if (req.method == "POST" && device_lost())
@@ -1734,6 +1689,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
 bool HttpServer::device_lost() {
   const bool lost = (backend_ != nullptr && backend_->device_lost()) ||
                     (embeddings_ != nullptr && embeddings_->device_lost()) ||
+                    (rerank_ != nullptr && rerank_->device_lost()) ||
                     (images_ != nullptr && images_->device_lost());
   if (!lost)
     return false;

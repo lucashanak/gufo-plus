@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
@@ -37,10 +38,12 @@
 #include "src/core/json.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/os_info.hpp"
+#include "src/core/prompt_too_long.hpp"
 #include "src/mem/account.hpp"
 #include "src/mem/ledger.hpp"
 #include "tests/cache/fake_adapter.hpp"
 #include "tests/cli/fake_cache_resources.hpp"
+#include "tests/cli/metrics_values.hpp"
 
 namespace {
 thread_local bool fail_prompt_enqueue_allocation{};
@@ -241,6 +244,7 @@ struct FakeControl {
   bool supports_batched_advance{false};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
+  bool accepts_prompt_context{false};
   bool multi_token_decode{false};
   bool batched_multi_token_decode{false};
   std::size_t actual_batch_width{4};
@@ -265,6 +269,9 @@ struct FakeControl {
   bool restore_beside_decode{true};
   std::atomic<bool> yielding{false};
   std::vector<std::string> output_pieces;
+  // Text the fake's pieces hold back (HeldText); "*" marks a selected token
+  // not advanced yet.
+  std::string held_text;
   std::uint32_t max_context{128};
   std::optional<std::size_t> stop_after;
   std::optional<std::size_t> eos_after;
@@ -520,6 +527,13 @@ public:
     return std::nullopt;
   }
 
+  void SetPromptContext(TextRunnerState& state,
+                        std::shared_ptr<const gufo::server::TextPromptContext>
+                            context) const override {
+    if (!control_->accepts_prompt_context)
+      TextModelRunner::SetPromptContext(state, std::move(context));
+  }
+
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override {
     control_->decode_calls.fetch_add(1, std::memory_order_relaxed);
@@ -660,6 +674,14 @@ public:
         .piece = std::to_string(*fake.frontier),
         .logprobs = probabilities,
     };
+  }
+
+  [[nodiscard]] std::string HeldText(
+      const TextRunnerState&,
+      std::optional<TextRunnerToken> unadvanced) const override {
+    if (control_->held_text.empty())
+      return {};
+    return control_->held_text + (unadvanced ? "*" : "");
   }
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
@@ -1007,7 +1029,7 @@ void TestSharedPrefixWaitRequiresPrefixReuse() {
 }
 
 void TestParkedFollowersReserveVisibleSessions() {
-  namespace metrics = gufo::server::detail;
+  namespace metrics = gufo::server::testing;
   auto control = SharedPrefixControl(true);
   control->block_prefill_label = 1;
   std::binary_semaphore entered(0), release(0);
@@ -1020,7 +1042,7 @@ void TestParkedFollowersReserveVisibleSessions() {
     }
   };
   auto scheduler = MakeScheduler(control, 2);
-  const auto processing_before = metrics::RequestsProcessing().load();
+  const auto processing_before = metrics::RequestsProcessing();
   const auto prompt = SharedPrompt(1200, 7000, 100);
   auto leader = scheduler->Submit(prompt, 2, 0.0F);
   control->WaitForPrefill(1);
@@ -1033,8 +1055,7 @@ void TestParkedFollowersReserveVisibleSessions() {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
   while (std::chrono::steady_clock::now() < deadline) {
-    exceeded_capacity |=
-        metrics::RequestsProcessing().load() - processing_before > 2;
+    exceeded_capacity |= metrics::RequestsProcessing() - processing_before > 2;
     std::this_thread::yield();
   }
   const auto states = scheduler->SessionStates();
@@ -1287,7 +1308,7 @@ void TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse() {
 }
 
 void TestRequestTotalsDoNotNeedAConsumer() {
-  namespace metrics = gufo::server::detail;
+  namespace metrics = gufo::server::testing;
   const auto wait_terminal =
       [](const TextGenerationScheduler::Request& request) {
         const auto deadline =
@@ -1304,16 +1325,16 @@ void TestRequestTotalsDoNotNeedAConsumer() {
     auto scheduler = MakeScheduler(control, 1);
     gufo::server::RecordServerMetrics(
         scheduler->Submit({1, 10}, 1, 0.0F).Wait());
-    const auto cached_before = metrics::TotalCachedPromptTokens().load();
+    const auto cached_before = metrics::TotalCachedPromptTokens();
     // Never waited on, like a stream whose first write fails.
     auto abandoned = scheduler->Submit({1, 10, 100, 11}, 1, 0.0F);
     wait_terminal(abandoned);
-    Expect(metrics::TotalCachedPromptTokens().load() - cached_before == 3,
+    Expect(metrics::TotalCachedPromptTokens() - cached_before == 3,
            "a finished request counts before anyone reads it");
     abandoned = {};
     const auto consumed = scheduler->Submit({1, 10, 100, 11}, 1, 0.0F).Wait();
     gufo::server::RecordServerMetrics(consumed);
-    Expect(metrics::TotalCachedPromptTokens().load() - cached_before ==
+    Expect(metrics::TotalCachedPromptTokens() - cached_before ==
                3 + consumed.cached_prompt_tokens,
            "reading the result does not count it again");
   }
@@ -1323,16 +1344,15 @@ void TestRequestTotalsDoNotNeedAConsumer() {
     control->multi_token_decode = true;
     control->prefix_reuse = false;
     auto scheduler = MakeScheduler(control, 1);
-    const auto rounds_before = metrics::TotalDraftRounds().load();
-    const auto drafts_before = metrics::TotalDraftTokens().load();
-    const auto accepted_before = metrics::TotalDraftAcceptedTokens().load();
+    const auto rounds_before = metrics::TotalDraftRounds();
+    const auto drafts_before = metrics::TotalDraftTokens();
+    const auto accepted_before = metrics::TotalDraftAcceptedTokens();
     auto request = scheduler->Submit({7}, 5, 0.0F);
     wait_terminal(request);
-    Expect(
-        metrics::TotalDraftRounds().load() - rounds_before == 2 &&
-            metrics::TotalDraftTokens().load() - drafts_before == 7 &&
-            metrics::TotalDraftAcceptedTokens().load() - accepted_before == 5,
-        "draft totals count at completion");
+    Expect(metrics::TotalDraftRounds() - rounds_before == 2 &&
+               metrics::TotalDraftTokens() - drafts_before == 7 &&
+               metrics::TotalDraftAcceptedTokens() - accepted_before == 5,
+           "draft totals count at completion");
   }
 }
 
@@ -1426,10 +1446,10 @@ void TestBatchDeviceLossFailsSuccessfulPeers() {
 
 void TestModelOwnedBatchMetrics() {
   for (const std::size_t actual_width : {1U, 2U}) {
-    namespace metrics = gufo::server::detail;
-    const auto prompt_before = metrics::TotalPromptTokens().load();
-    const auto generated_before = metrics::TotalGenTokens().load();
-    const auto rounds_before = metrics::TotalDraftRounds().load();
+    namespace metrics = gufo::server::testing;
+    const auto prompt_before = metrics::TotalPromptTokens();
+    const auto generated_before = metrics::TotalGenTokens();
+    const auto rounds_before = metrics::TotalDraftRounds();
     auto control = std::make_shared<FakeControl>();
     control->multi_token_decode = true;
     control->batched_multi_token_decode = true;
@@ -1452,11 +1472,147 @@ void TestModelOwnedBatchMetrics() {
       Expect(result.token_metrics_recorded, "scheduled tokens counted live");
       gufo::server::RecordServerMetrics(result);
     }
-    Expect(metrics::TotalPromptTokens().load() - prompt_before == 2 &&
-               metrics::TotalGenTokens().load() - generated_before == 24 &&
-               metrics::TotalDraftRounds().load() - rounds_before == 8,
+    Expect(metrics::TotalPromptTokens() - prompt_before == 2 &&
+               metrics::TotalGenTokens() - generated_before == 24 &&
+               metrics::TotalDraftRounds() - rounds_before == 8,
            "speculative batches and HTTP completion count each token once");
   }
+}
+
+void TestRequestLatencyMetrics() {
+  namespace metrics = gufo::server::testing;
+  constexpr auto kQueue = "gufo_request_queue_seconds";
+  constexpr auto kFirstToken = "gufo_time_to_first_token_seconds";
+  constexpr auto kE2e = "gufo_e2e_request_latency_seconds";
+  constexpr auto kTpot = "gufo_time_per_output_token_seconds";
+  constexpr auto kItl = "gufo_inter_token_latency_seconds";
+  constexpr auto kPrefill = "gufo_request_prefill_time_seconds";
+  constexpr auto kDecode = "gufo_request_decode_time_seconds";
+  const auto queue_count = metrics::HistogramCount(kQueue);
+  const auto queue_sum = metrics::HistogramSum(kQueue);
+  const auto first_count = metrics::HistogramCount(kFirstToken);
+  const auto first_sum = metrics::HistogramSum(kFirstToken);
+  const auto e2e_count = metrics::HistogramCount(kE2e);
+  const auto e2e_sum = metrics::HistogramSum(kE2e);
+  const auto tpot_count = metrics::HistogramCount(kTpot);
+  const auto tpot_sum = metrics::HistogramSum(kTpot);
+  const auto itl_count = metrics::HistogramCount(kItl);
+  const auto itl_sum = metrics::HistogramSum(kItl);
+  const auto prefill_count = metrics::HistogramCount(kPrefill);
+  const auto prefill_sum = metrics::HistogramSum(kPrefill);
+  const auto decode_count = metrics::HistogramCount(kDecode);
+  const auto decode_sum = metrics::HistogramSum(kDecode);
+  auto control = std::make_shared<FakeControl>();
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 1);
+  auto first = scheduler->Submit({1}, 2, 0.0F);
+  control->WaitForPrefill(1);
+  auto second = scheduler->Submit({2}, 1, 0.0F);
+  const auto held_from = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const auto held_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - held_from)
+                           .count();
+  control->ReleasePrefill();
+  const auto first_result = first.Wait();
+  const auto second_result = second.Wait();
+  const double expected_queue =
+      (first_result.queue_ms + second_result.queue_ms) / 1e3;
+  const double expected_first =
+      (first_result.ttft_ms + second_result.ttft_ms) / 1e3;
+  Expect(metrics::HistogramCount(kQueue) - queue_count == 2 &&
+             metrics::HistogramCount(kFirstToken) - first_count == 2,
+         "each request is observed once in each latency histogram");
+  Expect(std::abs(metrics::HistogramSum(kQueue) - queue_sum - expected_queue) <
+                 1e-6 &&
+             std::abs(metrics::HistogramSum(kFirstToken) - first_sum -
+                      expected_first) < 1e-6,
+         "histogram sums match the per-request queue and first-token times");
+  Expect(second_result.queue_ms >= held_ms,
+         "the request that waited for the only session queued at least as "
+         "long as the prefill was held");
+  Expect(metrics::HistogramCount(kE2e) - e2e_count == 2 &&
+             metrics::HistogramSum(kE2e) - e2e_sum >= expected_first - 1e-6,
+         "end-to-end latency includes time to first token for both requests");
+  const auto expected_interval = first_result.mean_inter_token_ms / 1e3;
+  Expect(metrics::HistogramCount(kTpot) - tpot_count == 1 &&
+             metrics::HistogramCount(kItl) - itl_count == 1 &&
+             std::abs(metrics::HistogramSum(kTpot) - tpot_sum -
+                      expected_interval) < 1e-6 &&
+             std::abs(metrics::HistogramSum(kItl) - itl_sum -
+                      expected_interval) < 1e-6,
+         "only the two-token request contributes an interval and TPOT");
+  Expect(metrics::HistogramCount(kPrefill) - prefill_count == 2 &&
+             metrics::HistogramCount(kDecode) - decode_count == 2 &&
+             std::abs(metrics::HistogramSum(kPrefill) - prefill_sum -
+                      (first_result.prefill_ms + second_result.prefill_ms) /
+                          1e3) < 1e-6 &&
+             std::abs(metrics::HistogramSum(kDecode) - decode_sum -
+                      (first_result.decode_ms + second_result.decode_ms) /
+                          1e3) < 1e-6,
+         "prefill and decode histograms record measured phase times");
+}
+
+void TestRequestDistributionMetrics() {
+  namespace metrics = gufo::server::testing;
+  constexpr auto kPrompt = "gufo_request_prompt_tokens";
+  constexpr auto kGenerated = "gufo_request_generation_tokens";
+  constexpr auto kN = "gufo_request_params_n";
+  constexpr auto kMax = "gufo_request_params_max_tokens";
+  constexpr auto kLogical = "gufo_prompt_tokens_total";
+  constexpr auto kQueries = "gufo_prefix_cache_queries_total";
+  constexpr auto kHits = "gufo_prefix_cache_hits_total";
+  constexpr auto kLength =
+      "gufo_request_success_total{finished_reason=\"length\"}";
+  constexpr auto kStop = "gufo_request_success_total{finished_reason=\"stop\"}";
+  const auto prompt_count = metrics::HistogramCount(kPrompt);
+  const auto prompt_sum = metrics::HistogramSum(kPrompt);
+  const auto generated_count = metrics::HistogramCount(kGenerated);
+  const auto generated_sum = metrics::HistogramSum(kGenerated);
+  const auto n_count = metrics::HistogramCount(kN);
+  const auto n_sum = metrics::HistogramSum(kN);
+  const auto max_count = metrics::HistogramCount(kMax);
+  const auto max_sum = metrics::HistogramSum(kMax);
+  const auto logical = metrics::Unsigned(kLogical);
+  const auto queries = metrics::Unsigned(kQueries);
+  const auto hits = metrics::Unsigned(kHits);
+  const auto length = metrics::Unsigned(kLength);
+  const auto stop = metrics::Unsigned(kStop);
+
+  auto control = std::make_shared<FakeControl>();
+  control->snapshots = true;
+  control->stop_after = 3;
+  auto scheduler = MakeScheduler(control, 1);
+  const auto cold = scheduler->Submit({7, 70}, 2, 0.0F).Wait();
+  const auto warm = scheduler->Submit({7, 70, 700, 701, 71}, 999, 0.0F).Wait();
+  auto uncached_metadata = TextGenerationScheduler::RequestMetadata{};
+  uncached_metadata.cache_prompt = false;
+  const auto uncached =
+      scheduler->Submit({8}, 0, 0.0F, {}, false, uncached_metadata).Wait();
+  Expect(cold.cached_prompt_tokens == 0 && warm.cached_prompt_tokens == 4 &&
+             uncached.cached_prompt_tokens == 0,
+         "the requests exercise a miss, a hit and disabled prefix reuse");
+  Expect(metrics::HistogramCount(kPrompt) - prompt_count == 3 &&
+             metrics::HistogramSum(kPrompt) - prompt_sum == 8 &&
+             metrics::HistogramCount(kGenerated) - generated_count == 3 &&
+             metrics::HistogramSum(kGenerated) - generated_sum ==
+                 cold.completion_tokens + warm.completion_tokens +
+                     uncached.completion_tokens,
+         "completed request lengths include cached prompt and actual output");
+  Expect(metrics::HistogramCount(kN) - n_count == 3 &&
+             metrics::HistogramSum(kN) - n_sum == 3 &&
+             metrics::HistogramCount(kMax) - max_count == 2 &&
+             metrics::HistogramSum(kMax) - max_sum == 1001,
+         "max tokens preserves positive limits before engine caps");
+  Expect(metrics::Unsigned(kLogical) - logical == 8 &&
+             metrics::Unsigned(kQueries) - queries == 7 &&
+             metrics::Unsigned(kHits) - hits == 4,
+         "prefix metrics count cache-enabled admissions and actual reuse");
+  Expect(metrics::Unsigned(kLength) - length == 1 &&
+             metrics::Unsigned(kStop) - stop == 2,
+         "each successful request contributes its engine finish reason");
+  Expect(metrics::Unsigned("gufo_request_preemptions_total") == 0,
+         "ordinary scheduling exposes an initial zero preemption counter");
 }
 
 void TestMultiResidentPrefillUsesBoundedWorkUnits() {
@@ -2392,14 +2548,11 @@ void TestFifoReplacementAdmissionWithOneSlot() {
 }
 
 void TestServerMetricsAreLive() {
-  namespace metrics = gufo::server::detail;
-  const auto read = [](const auto& value) {
-    return value.load(std::memory_order_relaxed);
-  };
-  const auto prompt_before = read(metrics::TotalPromptTokens());
-  const auto generated_before = read(metrics::TotalGenTokens());
-  const auto processing_before = read(metrics::RequestsProcessing());
-  const auto deferred_before = read(metrics::RequestsDeferred());
+  namespace metrics = gufo::server::testing;
+  const auto prompt_before = metrics::TotalPromptTokens();
+  const auto generated_before = metrics::TotalGenTokens();
+  const auto processing_before = metrics::RequestsProcessing();
+  const auto deferred_before = metrics::RequestsDeferred();
   {
     auto control = std::make_shared<FakeControl>();
     control->block_advance_label = 1;
@@ -2407,15 +2560,15 @@ void TestServerMetricsAreLive() {
 
     auto active = scheduler->Submit({1, 10}, 3, 0.0F);
     control->WaitForAdvance(1);
-    Expect(read(metrics::TotalPromptTokens()) - prompt_before == 2,
+    Expect(metrics::TotalPromptTokens() - prompt_before == 2,
            "prompt tokens are counted when prefill executes");
-    Expect(read(metrics::TotalGenTokens()) - generated_before == 1,
+    Expect(metrics::TotalGenTokens() - generated_before == 1,
            "generated tokens are counted before the request completes");
-    Expect(read(metrics::RequestsProcessing()) - processing_before == 1,
+    Expect(metrics::RequestsProcessing() - processing_before == 1,
            "the running request is reported");
 
     auto queued = scheduler->Submit({2, 20}, 1, 0.0F);
-    Expect(read(metrics::RequestsDeferred()) - deferred_before == 1,
+    Expect(metrics::RequestsDeferred() - deferred_before == 1,
            "the waiting request is reported");
     control->ReleaseAdvance();
     const auto active_result = active.Wait();
@@ -2427,21 +2580,21 @@ void TestServerMetricsAreLive() {
            "scheduler results identify live token accounting");
     gufo::server::RecordServerMetrics(active_result);
     gufo::server::RecordServerMetrics(queued_result);
-    Expect(read(metrics::TotalPromptTokens()) - prompt_before == 4,
+    Expect(metrics::TotalPromptTokens() - prompt_before == 4,
            "HTTP completion does not count the prompt again");
-    Expect(read(metrics::TotalGenTokens()) - generated_before == 4,
+    Expect(metrics::TotalGenTokens() - generated_before == 4,
            "every generated token is counted once");
   }
-  Expect(read(metrics::RequestsProcessing()) == processing_before &&
-             read(metrics::RequestsDeferred()) == deferred_before,
+  Expect(metrics::RequestsProcessing() == processing_before &&
+             metrics::RequestsDeferred() == deferred_before,
          "a stopped scheduler withdraws its load");
 }
 
 void TestMetricsDuringCacheAdmission() {
-  namespace metrics = gufo::server::detail;
+  namespace metrics = gufo::server::testing;
   for (const bool cancel : {false, true}) {
-    const auto processing_before = metrics::RequestsProcessing().load();
-    const auto deferred_before = metrics::RequestsDeferred().load();
+    const auto processing_before = metrics::RequestsProcessing();
+    const auto deferred_before = metrics::RequestsDeferred();
     auto control = std::make_shared<FakeControl>();
     std::binary_semaphore entered(0), release(0);
     std::atomic<bool> arm{false};
@@ -2456,7 +2609,7 @@ void TestMetricsDuringCacheAdmission() {
     auto scheduler = MakeScheduler(control, 1);
     const auto first = scheduler->Submit({1, 10}, 1, 0.0F).Wait();
     Expect(first.tokens == ExpectedTokens(1, 1), "first request completes");
-    Expect(metrics::RequestsProcessing().load() == processing_before,
+    Expect(metrics::RequestsProcessing() == processing_before,
            "completed requests retire before Wait returns");
 
     arm.store(true);
@@ -2467,14 +2620,14 @@ void TestMetricsDuringCacheAdmission() {
     // before the scheduler pops this request; admission then waits for it.
     const auto admitted_deadline =
         std::chrono::steady_clock::now() + kTestTimeout;
-    while (metrics::RequestsProcessing().load() != processing_before + 1 &&
+    while (metrics::RequestsProcessing() != processing_before + 1 &&
            std::chrono::steady_clock::now() < admitted_deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    Expect(metrics::RequestsProcessing().load() == processing_before + 1 &&
-               metrics::RequestsDeferred().load() == deferred_before,
+    Expect(metrics::RequestsProcessing() == processing_before + 1 &&
+               metrics::RequestsDeferred() == deferred_before,
            "cache preparation remains visible as processing");
     auto queued = scheduler->Submit({2, 20}, 1, 0.0F);
-    Expect(metrics::RequestsDeferred().load() == deferred_before + 1,
+    Expect(metrics::RequestsDeferred() == deferred_before + 1,
            "requests waiting behind cache preparation remain deferred");
     if (cancel) {
       next.Cancel();
@@ -2488,8 +2641,8 @@ void TestMetricsDuringCacheAdmission() {
     if (!cancel)
       Expect(result.cache_hit && result.cached_prompt_tokens == 3,
              "continuation still reuses the live frontier");
-    Expect(metrics::RequestsProcessing().load() == processing_before &&
-               metrics::RequestsDeferred().load() == deferred_before,
+    Expect(metrics::RequestsProcessing() == processing_before &&
+               metrics::RequestsDeferred() == deferred_before,
            "completion and cancellation retire their gauges exactly once");
   }
   auto scheduler = MakeScheduler(std::make_shared<FakeControl>(), 1);
@@ -2502,16 +2655,15 @@ void TestMetricsDuringCacheAdmission() {
     failed = true;
   }
   Expect(failed, "unsupported prompt context fails during admission");
-  Expect(metrics::RequestsProcessing().load() == 0 &&
-             metrics::RequestsDeferred().load() == 0,
+  Expect(metrics::RequestsProcessing() == 0 && metrics::RequestsDeferred() == 0,
          "failed admission retires its processing count");
   Expect(scheduler->Submit({4}, 1, 0.0F).Wait().tokens == ExpectedTokens(4, 1),
          "failed admission releases the session for replacement work");
 }
 
 void TestSessionStatesFollowAdmittedRequests() {
-  namespace metrics = gufo::server::detail;
-  const auto processing_before = metrics::RequestsProcessing().load();
+  namespace metrics = gufo::server::testing;
+  const auto processing_before = metrics::RequestsProcessing();
   auto control = std::make_shared<FakeControl>();
   control->block_advance_label = 1;
   control->block_prefill_label = 2;
@@ -2548,7 +2700,7 @@ void TestSessionStatesFollowAdmittedRequests() {
              states[1].processed_prompt_tokens == 0 &&
              states[1].generated_tokens == 0 && states[1].remaining_tokens == 1,
          "concurrent requests hold distinct sessions");
-  Expect(metrics::RequestsProcessing().load() - processing_before == 2,
+  Expect(metrics::RequestsProcessing() - processing_before == 2,
          "processing sessions match the processing gauge");
   control->ReleasePrefill();
   Expect(first.Wait().tokens.size() == 8 && second.Wait().tokens.size() == 1,
@@ -2796,7 +2948,7 @@ void TestIdleDeviceProbe() {
   control->idle_probe_status = Status::kPending;
   TextSchedulerPolicy policy{.device_probe_interval =
                                  std::chrono::milliseconds(10)};
-  const auto before = gufo::server::detail::DeviceLostTotal().load();
+  const auto before = gufo::server::testing::DeviceLostTotal();
   auto scheduler = MakeScheduler(control, 1, {}, policy);
   {
     std::unique_lock lock(control->mutex);
@@ -2806,7 +2958,7 @@ void TestIdleDeviceProbe() {
         "an idle scheduler submits/polls without generation or HTTP traffic");
   }
   Expect(!scheduler->device_lost(), "pending probe is inconclusive");
-  Expect(gufo::server::detail::DeviceLostTotal() == before,
+  Expect(gufo::server::testing::DeviceLostTotal() == before,
          "pending probes do not count as losses");
   control->block_prefill_label = 1;
   auto request = scheduler->Submit({1}, 2, 0.0F);
@@ -2825,13 +2977,13 @@ void TestIdleDeviceProbe() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   Expect(scheduler->device_lost(), "idle probe loss is fatal and sticky");
   scheduler.reset();
-  Expect(gufo::server::detail::DeviceLostTotal() == before + 1,
+  Expect(gufo::server::testing::DeviceLostTotal() == before + 1,
          "confirmed idle loss increments the counter once");
 }
 
 void TestStallMonitor() {
   const auto stall_timeout = std::chrono::milliseconds(500);
-  const auto before = gufo::server::detail::DeviceLostTotal().load();
+  const auto before = gufo::server::testing::DeviceLostTotal();
   {
     auto control = std::make_shared<FakeControl>();
     control->block_prefill_label = 1;
@@ -2864,7 +3016,7 @@ void TestStallMonitor() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   Expect(scheduler->device_lost(),
          "a work unit that never returns is reported as a lost device");
-  Expect(gufo::server::detail::DeviceLostTotal() == before + 1,
+  Expect(gufo::server::testing::DeviceLostTotal() == before + 1,
          "a stall increments the loss counter once");
   bool rejected = false;
   try {
@@ -3104,6 +3256,67 @@ void TestStopPrefixFlushAndBatchIsolation() {
                  result.finish_reason ==
                      (limit == 4 ? Finish::kLength : Finish::kStop),
              "unmatched stop prefix is flushed on both EOS and length");
+    }
+  }
+}
+
+// Text a runner holds back until a later token shows what it is (Inkling's
+// call headers) ends the reply when generation stops first: on a stop token
+// or the token limit, counting a final token that was never advanced, and
+// through the stop-sequence filter.
+void TestHeldTextEndsTheReply() {
+  using Finish = gufo::server::TextGenerationBackend::FinishReason;
+  for (const bool multi : {false, true}) {
+    for (const bool final_advance : {true, false}) {
+      const auto make = [&] {
+        auto control = std::make_shared<FakeControl>();
+        control->incremental_text_is_exact = true;
+        control->multi_token_decode = multi;
+        control->final_token_advance_required = final_advance;
+        control->output_pieces = {"a", "", ""};
+        control->held_text = "HELD";
+        return control;
+      };
+      const auto run = [](const std::shared_ptr<FakeControl>& control,
+                          std::size_t limit,
+                          std::vector<std::string> stops = {}) {
+        auto scheduler = MakeScheduler(control, 1);
+        TextGenerationScheduler::RequestMetadata metadata;
+        metadata.stop_sequences = std::move(stops);
+        std::string streamed;
+        auto result = scheduler->Submit({1}, limit, 0.0F, {}, true, metadata)
+                          .Wait([&](std::string_view piece) {
+                            streamed += piece;
+                            return true;
+                          });
+        Expect(streamed == result.text, "held text streams as it ends");
+        return result;
+      };
+
+      const auto stopped = run(make(), 8);
+      Expect(stopped.finish_reason == Finish::kStop &&
+                 stopped.text == "aHELD" && stopped.tokens.size() == 3 &&
+                 !stopped.piece_ends.empty() &&
+                 stopped.piece_ends.back() == stopped.text.size(),
+             "a stop token publishes the held text after the last piece");
+
+      const auto capped = run(make(), 2);
+      const bool unadvanced = !multi && !final_advance;
+      Expect(capped.finish_reason == Finish::kLength &&
+                 capped.text == (unadvanced ? "aHELD*" : "aHELD"),
+             "the token limit publishes the held text, counting a final "
+             "token that was not advanced");
+
+      const auto matched = run(make(), 8, {"EL"});
+      Expect(matched.finish_reason == Finish::kStopSequence &&
+                 matched.stop_sequence == "EL" && matched.text == "aH",
+             "held text passes the stop-sequence filter");
+
+      auto control = make();
+      control->held_text.clear();
+      const auto plain = run(control, 8);
+      Expect(plain.finish_reason == Finish::kStop && plain.text == "a",
+             "nothing held adds nothing");
     }
   }
 }
@@ -3906,6 +4119,46 @@ void TestRetryDuringCancelledStreamAlignsToItsFrontier() {
   }
 }
 
+// A runner may attach a prompt context to every request (Inkling 2 passes its
+// tool names). A context that declares itself independent of the
+// tokenization, and carries no cache inputs, keeps the replayed answer
+// aligned to its frontier (#1154); any other context keeps the rendered
+// tokens.
+void TestPromptContextAllowsFrontierAlignment() {
+  struct Context final : gufo::server::TextPromptContext {
+    bool independent{false};
+    [[nodiscard]] bool TokenizationIndependent() const override {
+      return independent;
+    }
+  };
+  for (const int kind : {0, 1, 2}) {
+    auto control = std::make_shared<FakeControl>();
+    control->snapshots = true;
+    control->incremental_text_is_exact = true;
+    control->accepts_prompt_context = true;
+    auto scheduler = MakeScheduler(control, 1);
+    const auto first = scheduler->Submit({1, 10}, 1, 0.0F).Wait();
+    Expect(first.tokens == ExpectedTokens(1, 1), "the answer samples 100");
+    auto context = std::make_shared<Context>();
+    context->independent = kind != 0;
+    if (kind == 2)
+      context->cache_identity = {1};
+    TextRequestMetadata metadata;
+    metadata.prompt_context = context;
+    // Pieces "10" and "0" replay the text of the sampled token 100.
+    const auto replay =
+        scheduler->Submit({1, 10, 10, 0, 7}, 1, 0.0F, {}, false, metadata)
+            .Wait();
+    const bool aligned = kind == 1;
+    Expect(replay.prompt_tokens == (aligned ? 4U : 5U) &&
+               (!aligned || replay.cached_prompt_tokens == 3),
+           "context kind " + std::to_string(kind) +
+               (aligned ? " continues" : " keeps") + " the frontier (prompt " +
+               std::to_string(replay.prompt_tokens) + ", cached " +
+               std::to_string(replay.cached_prompt_tokens) + ")");
+  }
+}
+
 void TestIgnoreEosIsRequestScoped() {
   auto control = std::make_shared<FakeControl>();
   control->eos_after = 0;
@@ -4192,6 +4445,8 @@ void TestSharedStateWaitsInOrder() {
 // most recently admitted is stopped with memory_pressure and the older one
 // finishes.
 void TestSharedStatePausesThenPreempts() {
+  constexpr auto kPreemptions = "gufo_request_preemptions_total";
+  const auto before = gufo::server::testing::Unsigned(kPreemptions);
   constexpr std::size_t kPage = gufo::mem::kPageBytes;
   auto control = std::make_shared<FakeControl>();
   control->max_context = 32768;  // 32 pages at full context
@@ -4223,6 +4478,11 @@ void TestSharedStatePausesThenPreempts() {
   const auto after = scheduler->SharedStateSnapshot();
   Expect(after && after->pauses >= 2 && after->preemptions == 1,
          "both requests paused before one was stopped");
+  Expect(gufo::server::testing::Unsigned(kPreemptions) - before == 1,
+         "only the stopped request increments the process preemption counter");
+  scheduler.reset();
+  Expect(gufo::server::testing::Unsigned(kPreemptions) - before == 1,
+         "stopping the scheduler preserves the process preemption counter");
 }
 
 void TestPromptStateAdmissionBudget() {
@@ -4357,6 +4617,7 @@ int main() {
   TestBackendRejectsInvalidSamplingDefaults();
 #endif
   TestRetryDuringCancelledStreamAlignsToItsFrontier();
+  TestPromptContextAllowsFrontierAlignment();
   TestTokenLogprobs();
   TestReasoningTokenCount();
   TestPublicationWaitUsesRecentSubstantialPrefill();
@@ -4405,13 +4666,15 @@ int main() {
                  stopped.finish_reason ==
                      gufo::server::TextGenerationBackend::FinishReason::kStop,
              "unlimited default passes 128 tokens and still respects EOS");
-      for (const auto size : {256, 257}) {
+      for (const std::size_t size : {256, 257}) {
         bool rejected = false;
         try {
           (void)scheduler->Submit(std::vector<TextRunnerToken>(size, 1), 0,
                                   0.0F);
-        } catch (const std::length_error&) {
+        } catch (const gufo::core::PromptTooLong& error) {
           rejected = true;
+          Expect(error.tokens() == size && error.maximum() == 255,
+                 "the rejection reports the prompt and accepted sizes");
         }
         Expect(rejected, "full context is rejected before generation");
       }
@@ -4435,11 +4698,14 @@ int main() {
   TestRunnerCanSkipUnusedFinalAdvance();
   TestRetainedCappedReplyExecutesFinalToken();
   TestRunnerCanReuseExactIncrementalText();
+  TestHeldTextEndsTheReply();
   TestGenerationTraceRecordsPromptAndOutput();
   TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse();
   TestRequestTotalsDoNotNeedAConsumer();
   TestMultiTokenRunnerCanSwitchToBatchedExecution();
   TestModelOwnedBatchMetrics();
+  TestRequestLatencyMetrics();
+  TestRequestDistributionMetrics();
   TestBatchFailureIsolation();
   TestBatchDeviceLossFailsSuccessfulPeers();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
@@ -4496,8 +4762,8 @@ int main() {
   TestHostShortfallRefusesAdmission();
   TestStallMonitor();
   Expect(
-      gufo::server::detail::RequestsProcessing().load() == 0 &&
-          gufo::server::detail::RequestsDeferred().load() == 0,
+      gufo::server::testing::RequestsProcessing() == 0 &&
+          gufo::server::testing::RequestsDeferred() == 0,
       "all success, failure, cancellation and shutdown paths balance gauges");
   std::cout << "All text generation scheduler tests passed\n";
   return 0;

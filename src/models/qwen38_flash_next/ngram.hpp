@@ -163,6 +163,8 @@ private:
   bool ReadOne(std::uint32_t row, float* dst, std::vector<std::uint8_t>& buf,
                NgramCounters* owner);
   void Worker();
+  /// Reads one table page at a short interval while decode gathers arrive.
+  void KeepWarm();
 
   struct CacheEntry {
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
@@ -201,6 +203,10 @@ private:
   std::chrono::steady_clock::time_point started_;
   std::atomic<std::size_t> gather_reads_{0};
   double disk_rows_per_second_;
+  std::thread warmer_;
+  std::condition_variable warm_;
+  std::chrono::steady_clock::time_point warm_until_{};
+  bool warm_armed_{false};
 };
 
 }  // namespace gufo::models::qwen38_flash_next

@@ -129,6 +129,7 @@ struct ScheduledRequest {
   // says whether a chat template trimmed reply whitespace.
   std::optional<bool> align_frontier;
   bool stop_at_eos{true};
+  std::size_t requested_max_tokens{0};
   std::size_t token_limit{1};
   std::size_t prompt_state_bytes{0};
   std::shared_ptr<PromptBudget> prompt_budget;
@@ -186,6 +187,9 @@ struct ScheduledRequest {
   std::optional<TextGenerationScheduler::Clock::time_point>
       publication_wait_start;
   bool publication_waiting{false};
+  // The publication wait ran out (`cost_bound` or `cap`): its write is not
+  // worth waiting for longer, so admission does not wait for it again.
+  bool publication_wait_exhausted{false};
   // A disk restore runs on the scheduler thread and stops every resident
   // request while it reads. While others run, a request whose checkpoint is
   // only on disk waits, once, until a worker has read it into the page cache.
@@ -323,7 +327,7 @@ void PublishTerminal(const std::shared_ptr<ScheduledRequest>& request,
         request->sessions->requests[std::exchange(request->session, kNoSession)]
             .reset();
       }
-      detail::RequestsProcessing().fetch_sub(1, std::memory_order_relaxed);
+      Metrics().requests_processing.Add(-1);
     }
     request->phase.store(TextRequestPhase::kTerminal,
                          std::memory_order_release);
@@ -810,10 +814,8 @@ struct TextGenerationScheduler::Impl {
 
   /// Keeps the process-wide deferred gauge in step. Requires queue_mutex.
   void SetQueuedCountLocked(std::size_t count) {
-    detail::RequestsDeferred().fetch_add(
-        static_cast<std::int64_t>(count) -
-            static_cast<std::int64_t>(queued_count),
-        std::memory_order_relaxed);
+    Metrics().requests_deferred.Add(static_cast<std::int64_t>(count) -
+                                    static_cast<std::int64_t>(queued_count));
     queued_count = count;
   }
 
@@ -848,7 +850,7 @@ struct TextGenerationScheduler::Impl {
       }
     }
     request->counted_processing = true;
-    detail::RequestsProcessing().fetch_add(1, std::memory_order_relaxed);
+    Metrics().requests_processing.Add(1);
     SetQueuedCountLocked(queued_count - 1);
     if (!client.requests.empty()) {
       queued_clients.push_back(std::move(client));
@@ -986,7 +988,7 @@ struct TextGenerationScheduler::Impl {
   void MarkDeviceLost(std::string_view reason) noexcept {
     if (device_lost.exchange(true, std::memory_order_acq_rel))
       return;
-    detail::DeviceLostTotal().fetch_add(1, std::memory_order_relaxed);
+    Metrics().device_lost.Add(1);
     try {
       Logger::Error("scheduler", "event=device_lost remedy=restart reason=" +
                                      std::string(reason));
@@ -1098,8 +1100,41 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  /// Generation ended before a token showed what the runner's held-back text
+  /// is (TextModelRunner::HeldText): it is the reply's last text, after the
+  /// last token's piece.
+  void PublishHeldText(const std::shared_ptr<ScheduledRequest>& request,
+                       TextGenerationBackend::FinishReason& finish_reason) {
+    auto held = request->runner_request.HeldText();
+    if (held.empty())
+      return;
+    if (held.size() >
+        request->max_output_bytes - request->generated_output_bytes)
+      throw TextGenerationError(TextGenerationErrorCode::kOutputLimit,
+                                "text generation output byte limit exceeded");
+    request->generated_output_bytes += held.size();
+    if (incremental_text_is_exact && !request->result.piece_ends.empty())
+      request->result.piece_ends.back() += held.size();
+    auto piece = request->stop_filter.enabled()
+                     ? request->stop_filter.Push(held)
+                     : std::move(held);
+    if (incremental_text_is_exact)
+      request->result.text += piece;
+    if (!piece.empty() && !PublishPiece(request, std::move(piece)))
+      throw TextGenerationError(
+          TextGenerationErrorCode::kOutputBackpressure,
+          "text generation buffered output limit exceeded");
+    if (request->stop_filter.stopped()) {
+      request->result.stop_sequence = request->stop_filter.matched_sequence();
+      finish_reason = TextGenerationBackend::FinishReason::kStopSequence;
+    }
+  }
+
   void CompleteSuccess(const std::shared_ptr<ScheduledRequest>& request,
                        TextGenerationBackend::FinishReason finish_reason) {
+    if (finish_reason == TextGenerationBackend::FinishReason::kStop ||
+        finish_reason == TextGenerationBackend::FinishReason::kLength)
+      PublishHeldText(request, finish_reason);
     if (request->stop_filter.enabled()) {
       auto tail = request->stop_filter.Finish();
       request->result.text += tail;
@@ -1128,10 +1163,33 @@ struct TextGenerationScheduler::Impl {
     request->result.cache_disk_enqueue_ms = cache_commit.disk_enqueue_ms;
     ++finished_requests;
     FinalizeResult(request, finish_reason);
+    const auto finished_at = Clock::now();
     LogDecodeProgress(request, true);
     // Recorded here rather than by the HTTP adapter, so a client that leaves
     // before reading the result still counts.
     RecordRequestMetrics(request->result);
+    auto& metrics = Metrics();
+    metrics.e2e_request_seconds.Observe(
+        std::chrono::duration<double>(finished_at - request->request_start)
+            .count());
+    metrics.request_prefill_seconds.Observe(request->result.prefill_ms / 1e3);
+    metrics.request_decode_seconds.Observe(request->result.decode_ms / 1e3);
+    metrics.request_prompt_tokens.Observe(
+        static_cast<double>(request->result.prompt_tokens));
+    metrics.request_generation_tokens.Observe(
+        static_cast<double>(request->result.completion_tokens));
+    // The text API supports exactly one completion per request.
+    metrics.request_params_n.Observe(1);
+    if (request->requested_max_tokens > 0)
+      metrics.request_params_max_tokens.Observe(
+          static_cast<double>(request->requested_max_tokens));
+    if (finish_reason == TextGenerationBackend::FinishReason::kLength)
+      metrics.requests_finished_length.Add(1);
+    else
+      metrics.requests_finished_stop.Add(1);
+    if (request->inter_token_samples > 0)
+      metrics.time_per_output_token_seconds.Observe(
+          request->result.mean_inter_token_ms / 1e3);
     PublishTerminal(request);
   }
 
@@ -1345,12 +1403,14 @@ struct TextGenerationScheduler::Impl {
             request->publication_wait_limit =
                 std::min(request->publication_wait_limit, *limit);
             if (Clock::now() - *request->publication_wait_start >=
-                request->publication_wait_limit)
+                request->publication_wait_limit) {
+              request->publication_wait_exhausted = true;
               EndPublicationWait(
                   request, request->publication_wait_limit ==
                                    detail::PublicationWaitEstimate::kMaximumWait
                                ? "cap"
                                : "cost_bound");
+            }
           } else {
             EndPublicationWait(request, "no_estimate");
           }
@@ -1511,6 +1571,7 @@ struct TextGenerationScheduler::Impl {
     auto request = std::move(*youngest);
     paused.erase(youngest);
     state_preemptions.fetch_add(1, std::memory_order_relaxed);
+    Metrics().request_preemptions.Add(1);
     LogStateWait(*request, "state_preempted");
     CompleteFailure(request,
                     std::make_exception_ptr(TextGenerationError(
@@ -1584,14 +1645,20 @@ struct TextGenerationScheduler::Impl {
         // admission: when any wait or prefill, or the restore would stop
         // running work, read its files first so they proceed meanwhile.
         const bool running = !decoding.empty() || !capturing.empty();
+        // Work that would stop running decoders this long or longer runs
+        // beside them. The pool runs a restore's copies beside them only
+        // with a copy engine, but its wait for a disk write always.
         const auto beside_after =
-            running && runner_pool->restores_beside_decode()
-                ? std::max(
-                      scheduler_policy.restore_beside_decoders_after,
-                      std::chrono::duration_cast<std::chrono::microseconds>(
-                          DecodeRoundEstimate(decoding.size() +
-                                              capturing.size()) *
-                          scheduler_policy.restore_beside_rounds))
+            running ? std::max(
+                          scheduler_policy.restore_beside_decoders_after,
+                          std::chrono::duration_cast<std::chrono::microseconds>(
+                              DecodeRoundEstimate(decoding.size() +
+                                                  capturing.size()) *
+                              scheduler_policy.restore_beside_rounds))
+                    : std::chrono::microseconds::max();
+        const auto restore_beside_after =
+            runner_pool->restores_beside_decode()
+                ? beside_after
                 : std::chrono::microseconds::max();
         if (request->cache_prompt && !request->disk_warm_start &&
             (!prefilling.empty() || running)) {
@@ -1601,7 +1668,8 @@ struct TextGenerationScheduler::Impl {
           if (auto warm = runner_pool->WarmDisk(
                   request->prompt, request->prompt_context.get(),
                   request->cache_prefix_tokens,
-                  alone ? beside_after : std::chrono::microseconds::max());
+                  alone ? restore_beside_after
+                        : std::chrono::microseconds::max());
               warm && !warm->load(std::memory_order_acquire)) {
             request->disk_warm = std::move(warm);
             request->disk_warming = true;
@@ -1631,8 +1699,8 @@ struct TextGenerationScheduler::Impl {
         }
 
         const std::weak_ptr<ScheduledRequest> weak_request = request;
-        // A restore's copies use restore streams only, so running decoders
-        // keep stepping while they run.
+        // A restore's copies use restore streams only, and a wait for a disk
+        // write uses none, so running decoders keep stepping while they run.
         TextRunnerPool::RestoreCopyRunner beside_decoders;
         if (beside_after != std::chrono::microseconds::max())
           beside_decoders = [&](std::chrono::microseconds estimate,
@@ -1654,7 +1722,14 @@ struct TextGenerationScheduler::Impl {
             request->cache_prefix_tokens, request->stop_at_eos,
             request->cache_persist,
             request->state_ticket ? &*request->state_ticket : nullptr,
-            beside_decoders);
+            beside_decoders,
+            // A publication wait that ran out already decided how long its
+            // write is worth: admission does not wait for it again. One
+            // released for a small remaining gain (`available`) or without an
+            // estimate leaves the decision to the cache's own cost bound.
+            request->publication_wait_exhausted
+                ? request->publication.checkpoint_id
+                : 0);
         // What the session did not claim returns to the budget.
         request->state_ticket.reset();
         // Each admission may restore or capture a checkpoint of its own.
@@ -1674,6 +1749,14 @@ struct TextGenerationScheduler::Impl {
         request->result.cache_checkpoint_tokens = lookup.checkpoint_tokens;
         request->result.cached_prompt_tokens =
             request->runner_request.cached_prompt_tokens();
+        auto& metrics = Metrics();
+        metrics.logical_prompt_tokens.Add(request->result.prompt_tokens);
+        if (request->cache_prompt) {
+          metrics.prefix_cache_queries.Add(request->result.prompt_tokens);
+          metrics.prefix_cache_hits.Add(
+              std::min(request->result.cached_prompt_tokens,
+                       request->result.prompt_tokens));
+        }
         request->live_cached_prompt_tokens.store(
             request->result.cached_prompt_tokens, std::memory_order_relaxed);
         request->result.cache_restore_bytes =
@@ -1687,6 +1770,7 @@ struct TextGenerationScheduler::Impl {
         request->result.queue_ms = std::chrono::duration<double, std::milli>(
                                        Clock::now() - request->request_start)
                                        .count();
+        metrics.queue_seconds.Observe(request->result.queue_ms / 1e3);
         request->result.resident_requests_at_admission =
             prefilling.size() + decoding.size() + capturing.size() + 1;
         PublishAdmission(request);
@@ -1832,8 +1916,7 @@ struct TextGenerationScheduler::Impl {
       publication_prefill.ObserveContext(step.consumed_tokens, depth, step_ms);
       request->live_prefill_tokens.store(request->result.prefill_tokens,
                                          std::memory_order_relaxed);
-      detail::TotalPromptTokens().fetch_add(step.consumed_tokens,
-                                            std::memory_order_relaxed);
+      Metrics().prompt_tokens.Add(step.consumed_tokens);
       ++request->result.prefill_chunks;
       request->result.max_prefill_chunk_tokens = std::max(
           request->result.max_prefill_chunk_tokens, step.consumed_tokens);
@@ -1943,20 +2026,6 @@ struct TextGenerationScheduler::Impl {
   [[nodiscard]] bool PublishSelection(
       const std::shared_ptr<ScheduledRequest>& request,
       const TextDecodeSelection& selection) {
-    const auto now = Clock::now();
-    if (!request->previous_token.has_value()) {
-      request->result.ttft_ms = std::chrono::duration<double, std::milli>(
-                                    now - request->request_start)
-                                    .count();
-    } else {
-      const auto inter_token = now - *request->previous_token;
-      request->inter_token_total += inter_token;
-      request->result.max_inter_token_ms = std::max(
-          request->result.max_inter_token_ms,
-          std::chrono::duration<double, std::milli>(inter_token).count());
-      ++request->inter_token_samples;
-    }
-    request->previous_token = now;
     if (selection.piece.size() >
         request->max_output_bytes - request->generated_output_bytes) {
       CompleteFailure(request,
@@ -1965,6 +2034,23 @@ struct TextGenerationScheduler::Impl {
                           "text generation output byte limit exceeded")));
       return false;
     }
+    const auto now = Clock::now();
+    if (!request->previous_token.has_value()) {
+      request->result.ttft_ms = std::chrono::duration<double, std::milli>(
+                                    now - request->request_start)
+                                    .count();
+      Metrics().first_token_seconds.Observe(request->result.ttft_ms / 1e3);
+    } else {
+      const auto inter_token = now - *request->previous_token;
+      Metrics().inter_token_seconds.Observe(
+          std::chrono::duration<double>(inter_token).count());
+      request->inter_token_total += inter_token;
+      request->result.max_inter_token_ms = std::max(
+          request->result.max_inter_token_ms,
+          std::chrono::duration<double, std::milli>(inter_token).count());
+      ++request->inter_token_samples;
+    }
+    request->previous_token = now;
     request->generated_output_bytes += selection.piece.size();
     const auto* logprobs = RetainLogprobs(request, selection.logprobs);
     request->result.tokens.push_back(selection.token);
@@ -1974,7 +2060,7 @@ struct TextGenerationScheduler::Impl {
     }
     request->live_generated_tokens.store(request->result.tokens.size(),
                                          std::memory_order_relaxed);
-    detail::TotalGenTokens().fetch_add(1, std::memory_order_relaxed);
+    Metrics().gen_tokens.Add(1);
     const auto piece = request->stop_filter.enabled()
                            ? request->stop_filter.Push(selection.piece)
                            : selection.piece;
@@ -2545,7 +2631,8 @@ struct TextGenerationScheduler::Impl {
 
   /// Runs `work` on its own thread while this thread steps decoders, until
   /// it returns; rethrows what it threw. Only an admission's restore copies
-  /// come here: they touch no executor stream (cache::RestoreCopyRunner).
+  /// and its wait for disk writes come here: they touch no executor stream
+  /// (cache::RestoreCopyRunner, ComponentTextCache::Acquire).
   void RunBesideDecoders(
       const std::function<void()>& work,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
@@ -2556,6 +2643,9 @@ struct TextGenerationScheduler::Impl {
     std::exception_ptr error;
     std::thread worker([&] {
       try {
+        // Also held around a wait for disk writes, which copies nothing: on
+        // this thread, which leases no stream, it only makes
+        // CopyingBesideDecode() true.
         const cache::BesideDecodeScope beside;
         work();
       } catch (...) {
@@ -3139,12 +3229,13 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   }
   const auto context = impl_->runner_pool->runner().Descriptor().max_context;
   if (prompt.size() >= context) {
-    throw PromptTooLong(prompt.size(), context == 0 ? 0 : context - 1,
-                        "prompt has " + std::to_string(prompt.size()) +
-                            " tokens but the context is " +
-                            std::to_string(context) +
-                            "; increase --context or shorten the "
-                            "conversation");
+    // Generation needs one free position, so the longest accepted prompt is
+    // one token shorter than the context.
+    throw core::PromptTooLong(
+        prompt.size(), context == 0 ? 0 : context - 1,
+        "prompt has " + std::to_string(prompt.size()) +
+            " tokens but the context is " + std::to_string(context) +
+            "; increase --context or shorten the conversation");
   }
   const std::size_t available = context - prompt.size();
   const std::size_t prompt_tokens = prompt.size();
@@ -3186,11 +3277,17 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
   // A client replays the previous answer as text, and the next prompt's
   // tokenization of it need not match the sampled tokens (#1154). Comparing
-  // that text needs exact per-token decoding.
-  if (metadata.cache_prompt && request->prompt_context == nullptr &&
+  // that text needs exact per-token decoding, and a prompt context must
+  // allow the rewrite.
+  const auto* prompt_context = request->prompt_context.get();
+  if (metadata.cache_prompt &&
+      (prompt_context == nullptr ||
+       (prompt_context->TokenizationIndependent() &&
+        prompt_context->cache_identity.empty())) &&
       impl_->incremental_text_is_exact)
     request->align_frontier = metadata.chat_template;
   request->stop_at_eos = metadata.stop_at_eos;
+  request->requested_max_tokens = max_tokens;
   request->token_limit =
       max_tokens > 0 ? std::min(max_tokens, available) : available;
   // Shared session state (#715): a request ends where the shared state ends,

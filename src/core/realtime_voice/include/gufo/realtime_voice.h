@@ -36,6 +36,10 @@ typedef struct GufoRealtimeVoiceSettings {
   size_t tools_len;
   size_t max_output_tokens;
   bool reasoning;
+  GufoRealtimeVoiceBytes voice;
+  GufoRealtimeVoiceBytes response_instructions;
+  bool call_tools;
+  bool out_of_band;
 } GufoRealtimeVoiceSettings;
 
 typedef struct GufoRealtimeVoiceVadSettings {
@@ -81,8 +85,10 @@ typedef struct GufoRealtimeVoiceHost {
                     GufoRealtimeVoiceErrorSetFn set_error, void* error_ctx);
   void (*on_vad_settings)(void* context, bool has_vad,
                           const GufoRealtimeVoiceVadSettings* vad);
+  /* `record`: keep the turn's audio for `transcribe_turn`. */
   bool (*append_audio)(void* context, const uint8_t* pcm, size_t len,
-                       GufoRealtimeVoiceErrorSetFn set_error, void* error_ctx);
+                       bool record, GufoRealtimeVoiceErrorSetFn set_error,
+                       void* error_ctx);
   bool (*commit_audio)(void* context, bool* committed,
                        GufoRealtimeVoiceErrorSetFn set_error, void* error_ctx);
   bool (*clear_audio)(void* context, GufoRealtimeVoiceErrorSetFn set_error,
@@ -95,6 +101,19 @@ typedef struct GufoRealtimeVoiceHost {
   bool (*add_tool_outputs)(void* context, const GufoRealtimeVoiceBytes* outputs,
                            size_t count, GufoRealtimeVoiceErrorSetFn set_error,
                            void* error_ctx);
+  bool (*serves_model)(void* context, const uint8_t* name, size_t len);
+  /* Transcribes the recorded audio of the user turn committed last;
+     `language` is empty when the model detects it. The host calls
+     `on_transcript` once with the whole transcript. */
+  bool (*transcribe_turn)(void* context, GufoRealtimeVoiceBytes language,
+                          GufoRealtimeVoiceBytes prompt,
+                          GufoRealtimeVoiceBytesFn on_transcript,
+                          void* transcript_ctx,
+                          GufoRealtimeVoiceErrorSetFn set_error,
+                          void* error_ctx);
+  bool (*delete_user_turn)(void* context, GufoRealtimeVoiceErrorSetFn set_error,
+                           void* error_ctx);
+  bool (*supports_response_options)(void* context);
 } GufoRealtimeVoiceHost;
 
 GufoRealtimeVoice* gufo_realtime_voice_new(const uint8_t* id, size_t id_len,
@@ -169,6 +188,80 @@ GufoRealtimeVoiceStatus gufo_realtime_voice_response_finish(
     const GufoRealtimeVoice* session,
     const GufoRealtimeVoiceResponseOutcome* outcome,
     GufoRealtimeVoiceSendFn send_event, void* send_ctx);
+
+/* The /v1/realtime?intent=transcription protocol. The handle owns all
+   protocol state, and the host's live streams and voice activity detectors
+   that it opened, which it frees through the host. Single-threaded: one
+   receive loop drives it. */
+typedef struct GufoRealtimeTranscription GufoRealtimeTranscription;
+
+typedef enum GufoRealtimeCall {
+  GUFO_REALTIME_CALL_OK = 0,
+  GUFO_REALTIME_CALL_FAILED = 1,
+  GUFO_REALTIME_CALL_THREW = 2,
+} GufoRealtimeCall;
+
+/* One runner call: text goes to on_text, which returns false to stop the
+   runner; then the transcript (OK) or the failure (FAILED, or what() for
+   THREW) goes to on_result. */
+typedef struct GufoRealtimeRun {
+  void* call;
+  bool (*on_text)(void* call, const uint8_t* text, size_t len);
+  void (*on_result)(void* call, const uint8_t* text, size_t len);
+} GufoRealtimeRun;
+
+/* noise: a stopped turn with too little voiced audio. */
+typedef struct GufoRealtimeVadEvent {
+  bool start;
+  bool noise;
+  uint64_t sample;
+  size_t offset;
+} GufoRealtimeVadEvent;
+
+/* Stored by the session; context outlives it. Callbacks never re-enter it.
+   Audio is 24 kHz: PCM16 bytes or mono floats. */
+typedef struct GufoRealtimeTranscriptionHost {
+  void* context;
+  GufoRealtimeVoiceSendFn send_text;
+  bool (*cancelled)(void* context);
+  bool (*serves_model)(void* context, const uint8_t* name, size_t len);
+  /* One info line, without the request id. */
+  void (*log_info)(void* context, const uint8_t* line, size_t len);
+  /* Sets the chunks and the 16 kHz samples transcribed. */
+  GufoRealtimeCall (*transcribe)(void* context, const uint8_t* pcm16,
+                                 size_t len, GufoRealtimeVoiceBytes language,
+                                 GufoRealtimeVoiceBytes prompt, size_t* chunks,
+                                 size_t* samples, const GufoRealtimeRun* run);
+  /* NULL with the failure to run->on_result. */
+  void* (*live_open)(void* context, const GufoRealtimeRun* run);
+  GufoRealtimeCall (*live_push)(void* context, void* live, const float* samples,
+                                size_t n, const GufoRealtimeRun* run);
+  GufoRealtimeCall (*live_finish)(void* context, void* live,
+                                  const GufoRealtimeRun* run);
+  void (*live_free)(void* context, void* live);
+  /* NULL with the failure to run->on_result. */
+  void* (*vad_open)(void* context, double threshold,
+                    int32_t silence_duration_ms, const GufoRealtimeRun* run);
+  /* Events go to on_event; returns whether speech continues. */
+  bool (*vad_push)(void* context, void* vad, const float* samples, size_t n,
+                   void (*on_event)(void* events,
+                                    const GufoRealtimeVadEvent* event),
+                   void* events);
+  void (*vad_free)(void* context, void* vad);
+} GufoRealtimeTranscriptionHost;
+
+/* NULL on invalid input. */
+GufoRealtimeTranscription* gufo_realtime_transcription_new(
+    const uint8_t* id, size_t id_len, const uint8_t* model, size_t model_len,
+    bool supports_live, const GufoRealtimeTranscriptionHost* host);
+void gufo_realtime_transcription_free(GufoRealtimeTranscription* session);
+/* Sends session.created. */
+GufoRealtimeVoiceStatus gufo_realtime_transcription_start(
+    GufoRealtimeTranscription* session);
+/* Handles one client text message. CLOSED: a send failed or the socket was
+   cancelled. INTERNAL: invalid input or a bug. */
+GufoRealtimeVoiceStatus gufo_realtime_transcription_handle(
+    GufoRealtimeTranscription* session, const uint8_t* raw, size_t len);
 
 #ifdef __cplusplus
 }

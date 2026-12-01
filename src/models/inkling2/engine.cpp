@@ -164,25 +164,29 @@ struct Engine::Impl {
   hipEvent_t ev_fork = nullptr, ev_join = nullptr, ev_bank = nullptr;
   // Cancellable passes: the last two visits' ends (see MaybeYield).
   hipEvent_t ev_visit[2] = {};
-  // Decode steps: a visit's q and output-projection weights are read on a
-  // side stream while the latency-bound mixes and attention run (the DRAM is
-  // mostly idle then), so their GEMVs find them in the last-level cache.
-  // Twenty blocks: more take CUs from the main chain. Only where
-  // Engine::Create measured it to pay: on Windows/TheRock 10.0 the side
-  // stream's cross-queue waits in the replayed graph cost more than the
+  // Decode steps: dense weights are read on a side stream while the
+  // latency-bound mixes, controllers, router and attention run (the DRAM is
+  // mostly idle then), so their GEMVs find them in the last-level cache: the
+  // next visit's q projection (and its loop controllers) beside the expert
+  // input and router, the gate projection beside the attention inputs, the
+  // output projection and the router beside the attention. The expert GEMVs
+  // between a prefetch and its use stream with DLC loads, which do not
+  // allocate in that cache. Eight blocks (four loads in flight per thread)
+  // reach the DRAM rate; more take CUs and bandwidth from the main chain.
+  // Only where Engine::Create measured it to pay: on Windows/TheRock 10.0 the
+  // side stream's cross-queue waits in the replayed graph cost more than the
   // prefetch saves (decode 39.4 tok/s with it, 46.0 without at C = 1).
-  static constexpr int kPrefetchBlocks = 20;
+  static constexpr int kPrefetchBlocks = 8;
   bool decode_prefetch = false;
   hipStream_t dps = nullptr;
   hipEvent_t ev_pf = nullptr, ev_pfj = nullptr;
   bool pf_open = false;
-  void Prefetch(const void* p, std::size_t bytes, const void* p2 = nullptr,
-                std::size_t bytes2 = 0) {
-    if (!decode_prefetch || bytes + bytes2 == 0)
+  void Prefetch(const fs::TouchList& l) {
+    if (!decode_prefetch || l.n == 0)
       return;
     Check(hipEventRecord(ev_pf, ds), "prefetch fork");
     Check(hipStreamWaitEvent(dps, ev_pf, 0), "prefetch fork");
-    fs::Touch(dps, p, bytes, kPrefetchBlocks, p2, bytes2);
+    fs::TouchN(dps, l, kPrefetchBlocks);
     pf_open = true;
   }
   void PrefetchJoin() {
@@ -243,8 +247,7 @@ struct Engine::Impl {
   float *cur, *prelude, *bankout;
   float* blocks[6];
   float* bank[4];
-  float *mixed, *ctl[3], *in[3], *msgs, *msgs_next, *minv[2], *xinv, *gbuf,
-      *gate64, *gainb, *forgetb;
+  float *mixed, *ctl[3], *in[3], *msgs, *msgs_next, *minv[2], *xinv, *gate64;
   float *Qb, *Kb, *Vb, *Rb, *Gb, *Sb, *Ob, *AOp, *AO, *h, *hn, *mixf, *rlog,
       *wts;
   float *dynK, *dynV, *gu, *act, *ye, *moe;
@@ -289,6 +292,18 @@ struct Engine::Impl {
       return dw.Ptr(t);
     return half_of.at(t.data);
   }
+  /// k-interleaved BF16 copy of a controller gain/forget matrix [2304][64]
+  /// (prefill apply + norm).
+  std::map<const void*, void*> k4_of;
+  const void* HW4(const TensorRef& t) const { return k4_of.at(t.data); }
+  void MakeK4(const TensorRef& t) {
+    if (t.size_bytes == 0 || k4_of.count(t.data))
+      return;
+    void* d = AllocDevice(t.size_bytes / 2, "ctl k4 weights");
+    scratch_allocs.push_back(d);
+    fs::CtlWeightsK4(s, DF(t), d, static_cast<int>(t.ne[1]));
+    k4_of[t.data] = d;
+  }
   /// BF16 copy of a BF16-exact F32 tensor on the device: the same values in
   /// half the bytes, without reading back from the host mapping.
   void MakeHalf(const TensorRef& t) {
@@ -308,7 +323,7 @@ struct Engine::Impl {
   // all rows of the verification are one session's (else several sessions'
   // rows, each run through the per-row attention kernel)
   bool verify_one_session = true;
-  float* d_vcap = nullptr;  // [48][6656][kVerifyRows] conv inputs of a step
+  float* d_vcap = nullptr;  // [48][kVerifyRows][6656] conv inputs of a step
   // device argmax and GPU linear sampler workspaces
   float* d_amax_ws = nullptr;
   int* d_amax = nullptr;
@@ -354,9 +369,19 @@ struct Engine::Impl {
   // one-input projections and the output matrix stay faster per row)
   static constexpr int kMmaHeadRows = kChunk;
   // verification steps from this many rows group the MoE pairs by expert
-  // (consecutive rows of a session share most of their experts)
-  static constexpr int kGroupedVerifyRows = 6;
+  // (consecutive rows of a session share most of their experts; several
+  // sessions' rows share fewer)
+  static constexpr int kGroupedVerifyRows = 4;
+  static constexpr int kGroupedBatchVerifyRows = 6;
   static constexpr int kMsgInvTokens = 1024;
+  // A visit of a longer ubatch also checks for cancellation between its
+  // attention and expert halves: a pass then stops as soon as one of this
+  // width does.
+  static constexpr int kMidVisitCancelTokens = 2048;
+  // From this ubatch size the loop controllers' apply also normalises the rows
+  // (fewer bytes moved); below it the separate kernels have more blocks
+  // (measured: pp64 -1%, pp256 equal, pp512 +0.7%).
+  static constexpr int kFusedCtlNormTokens = 512;
   static constexpr int kWideTileTokens =
       256;  // ubatches at least this long use 128-token GEMM tiles
   // token strides (floats) of the decode buffers
@@ -367,13 +392,20 @@ struct Engine::Impl {
   int nb = 1;  // tokens of the decode step being built
   float* d_blk[16];
   int nblk_alloc = 0;
+  struct Visit {
+    int ip;    // physical layer
+    bool msg;  // a later pass's core visit (loop controllers on its inputs)
+  };
+  std::vector<Visit> d_visits;  // the decode step's visits (BuildDecode)
+  int d_visit = 0;              // index of the visit DLayer builds
   int* d_ids8;
   fs::MoeGroups d_groups{};  // wide steps: pairs grouped by expert
   void* d_qa = nullptr;      // wide steps: quantized GEMV inputs
   float* d_qs = nullptr;
   int* d_step;  // {token, position, row within its session}
   unsigned* d_counter;
-  unsigned* d_ccnt;  // fused controller apply + norm: [kMaxB][4]
+  unsigned* d_ccnt;     // fused controller apply + norm: [kMaxB][4]
+  unsigned* d_moe_cnt;  // fused expert gate/up + down: [2][kMaxB * 8]
   fs::SlotEntry* d_tbl;
   const float* d_states[16];
   int d_ns = 0;
@@ -387,11 +419,47 @@ struct Engine::Impl {
     std::size_t total =
         0;  // visit units of the whole Forward call (48 per ubatch)
     std::size_t done = 0;
-    std::size_t k = 1;  // next group boundary index
+    std::size_t k = 1;       // next group boundary index
+    std::size_t checks = 0;  // cancellation points passed
   };
+  // The cancellable pass that is running (Ubatch), for the cancellation point
+  // inside a visit.
+  YieldRun* run = nullptr;
+  /// A cancellation point. Kernels run far behind their launches (a pass is
+  /// queued in a few milliseconds): the launches stay one point ahead of the
+  /// device, so a cancellation stops the pass within about two points. The
+  /// device stays busy; the arithmetic is unchanged.
+  void CancelPoint(YieldRun* y) {
+    if (y == nullptr || y->spec == nullptr || !y->spec->cancelled)
+      return;
+    ++y->checks;
+    Check(hipEventRecord(ev_visit[y->checks & 1], s), "visit event");
+    if (y->checks >= 2)
+      Check(hipEventSynchronize(ev_visit[(y->checks - 1) & 1]), "visit wait");
+    bool stop = true;
+    try {
+      stop = y->spec->cancelled();
+    } catch (...) {
+    }
+    if (stop) {
+      // No queued work of this pass may outlive it: the next Forward reuses
+      // the scratch (both streams).
+      Check(hipStreamSynchronize(s), "cancel sync");
+      Check(hipStreamSynchronize(ps), "cancel sync");
+      throw PrefillCancelled();
+    }
+  }
   // Live between two visits of a ubatch: cur, prelude, bankout, blocks[6],
-  // bank[4].
+  // bank[4]. Only a yield to another session spills them, so the area exists
+  // from the first one (Engine::ReserveYieldSpill makes it at load).
   float* spill_buf[13] = {};
+  void EnsureSpill() {
+    if (spill_buf[0] != nullptr)
+      return;
+    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
+    for (auto& b : spill_buf)
+      b = NewBuf(static_cast<std::size_t>(U) * kEmbd);
+  }
   float** LiveBufs(float** out) {
     int n = 0;
     out[n++] = cur;
@@ -404,6 +472,7 @@ struct Engine::Impl {
     return out;
   }
   void Spill() {
+    EnsureSpill();
     float* live[13];
     LiveBufs(live);
     const std::size_t rows = static_cast<std::size_t>(T) * kEmbd * 4;
@@ -430,27 +499,7 @@ struct Engine::Impl {
     if (y == nullptr || y->spec == nullptr)
       return false;
     ++y->done;
-    if (y->spec->cancelled) {
-      // Kernels run far behind their launches (a pass is queued in a few
-      // milliseconds): keep one visit queued ahead of the device, so a
-      // cancellation stops the pass within about two visits. The device
-      // stays busy; the arithmetic is unchanged.
-      Check(hipEventRecord(ev_visit[y->done & 1], s), "visit event");
-      if (y->done >= 2)
-        Check(hipEventSynchronize(ev_visit[(y->done - 1) & 1]), "visit wait");
-      bool stop = true;
-      try {
-        stop = y->spec->cancelled();
-      } catch (...) {
-      }
-      if (stop) {
-        // No queued work of this pass may outlive it: the next Forward reuses
-        // the scratch (both streams).
-        Check(hipStreamSynchronize(s), "cancel sync");
-        Check(hipStreamSynchronize(ps), "cancel sync");
-        throw PrefillCancelled();
-      }
-    }
+    CancelPoint(y);
     const std::size_t g = y->spec->groups;
     if (!y->spec->yield || g < 2 || y->done >= y->total || y->k >= g)
       return false;
@@ -482,6 +531,7 @@ struct Engine::Impl {
     pos0 = saved_pos0;
     nblocks = saved_nblocks;
     ubatch_cps = saved_cps;
+    run = y;
     if (mid) {
       Unspill();
       // The dense-GEMM work items are per ubatch and shared: another session's
@@ -568,8 +618,6 @@ struct Engine::Impl {
     cp_conv = NewBuf(Engine::kMaxPassCheckpoints * kCpConvFloats);
     prelude = NewBuf(u * kEmbd);
     bankout = NewBuf(u * kEmbd);
-    for (auto& b : spill_buf)
-      b = NewBuf(u * kEmbd);  // layered prefill spill area
     for (auto& b : blocks)
       b = NewBuf(u * kEmbd);
     for (auto& b : bank)
@@ -584,10 +632,7 @@ struct Engine::Impl {
     minv[0] = NewBuf(u * 4);
     minv[1] = NewBuf(u * 4);
     xinv = NewBuf(u * 3);
-    gbuf = NewBuf(u * 2 * kEmbd);
     gate64 = NewBuf(u * 64 * 3);
-    gainb = NewBuf(u * kEmbd);
-    forgetb = NewBuf(u * kEmbd);
     Qb = NewBuf(u * kQ);
     Kb = NewBuf(u * kKV);
     Vb = NewBuf(u * kKV);
@@ -604,10 +649,7 @@ struct Engine::Impl {
     wts = NewBuf(u * 8);
     dynK = NewBuf(u * 32);
     dynV = NewBuf(u * 32);
-    gu = NewBuf(u * 8 * 2 * 1152);
-    act = NewBuf(u * 8 * 1152);
     ye = NewBuf(u * 8 * kEmbd);
-    moe = NewBuf(u * kEmbd);
     ids_d = NewInts(u * 8);
     tok_d = NewInts(u);
     off_d = NewInts(129);
@@ -707,6 +749,8 @@ struct Engine::Impl {
           MakeHalf(c.down);
           MakeHalf(c.gain);
           MakeHalf(c.forget);
+          MakeK4(c.gain);
+          MakeK4(c.forget);
         }
       }
     }
@@ -792,6 +836,8 @@ struct Engine::Impl {
     Check(hipMemset(d_counter, 0, B * 4), "counter");
     d_ccnt = reinterpret_cast<unsigned*>(NewInts(B * 4));
     Check(hipMemset(d_ccnt, 0, B * 4 * 4), "controller counters");
+    d_moe_cnt = reinterpret_cast<unsigned*>(NewInts(2 * B * 8));
+    Check(hipMemset(d_moe_cnt, 0, 2 * B * 8 * 4), "expert counters");
     d_tbl = static_cast<fs::SlotEntry*>(
         AllocDevice(B * 48 * sizeof(fs::SlotEntry), "slot table"));
     scratch_allocs.push_back(d_tbl);
@@ -841,6 +887,15 @@ struct Engine::Impl {
     }
     Check(hipStreamSynchronize(s), "init decode weights");
     head_fast = IsType(w->output, kk::kTQ8_0);
+    // The generic expert kernels stage F32 gate/up and activation rows: a whole
+    // ubatch of pairs when a layer's prefill takes them, else only a decode
+    // step's eight.
+    const bool generic_moe =
+        std::ranges::any_of(lf, [](const LayerFast& f) { return f.moe < 0; });
+    const std::size_t pairs = generic_moe ? static_cast<std::size_t>(U) * 8 : 8;
+    gu = NewBuf(pairs * 2 * static_cast<std::size_t>(ff));
+    act = NewBuf(pairs * static_cast<std::size_t>(ff));
+    moe = NewBuf((generic_moe ? static_cast<std::size_t>(U) : 1) * kEmbd);
   }
 
   // ---- helpers ----
@@ -952,6 +1007,23 @@ struct Engine::Impl {
             xinv + static_cast<std::size_t>(is_swa ? 0 : j) * T,
             ctl_half ? 1 : 0};
       }
+      // The input norms run inside the controllers' apply (same values).
+      if (ctl_half && F.proj && T >= kFusedCtlNormTokens) {
+        for (int j = 0; j < 3; ++j) {
+          cj.j[j].nw = DF(is_swa   ? L.attn_norm
+                          : j == 0 ? L.attn_q_inp_norm
+                          : j == 1 ? L.attn_k_inp_norm
+                                   : L.attn_v_inp_norm);
+          // Only the sink projection reads an F32 window-layer input (q's).
+          cj.j[j].nout = is_swa && j ? nullptr : in[j];
+          cj.j[j].nout16 = in16[j];
+          const LoopController& c = L.loop[kStreamQ + j];
+          cj.j[j].gain4 = HW4(c.gain);
+          cj.j[j].forget4 = HW4(c.forget);
+        }
+        normed = true;
+        have16 = true;
+      }
       fs::CtlPrefill(s, cj, T, cfg->rms_eps);
       for (int j = 0; j < 3; ++j)
         inp[j] = {ctl[j], kEmbd};
@@ -959,7 +1031,11 @@ struct Engine::Impl {
     const float* iq;
     const float* ik;
     const float* iv;
-    if (normed) {
+    if (normed && msg) {
+      iq = in[0];
+      ik = in[1];
+      iv = in[2];
+    } else if (normed) {
       iq = in[0];
       ik = is_swa ? in[0] : in[1];
       iv = is_swa ? in[0] : in[2];
@@ -1133,6 +1209,8 @@ struct Engine::Impl {
       std::swap(cur, AO);
     }
     // ffn_inp = cur
+    if (T > kMidVisitCancelTokens)
+      CancelPoint(run);
 
     // F. MoE input
     const float* hin = mixf;
@@ -1169,6 +1247,14 @@ struct Engine::Impl {
                  msg_inv ? msg_inv + 3 * static_cast<std::size_t>(T) : nullptr,
                  xinv,
                  ctl_half ? 1 : 0};
+      if (ctl_half && F.moe >= 0 && T >= kFusedCtlNormTokens) {
+        cj.j[0].nw = DF(L.ffn_norm);
+        cj.j[0].nout = h;
+        cj.j[0].nout16 = p_h16;
+        cj.j[0].gain4 = HW4(c.gain);
+        cj.j[0].forget4 = HW4(c.forget);
+        h_done = true;
+      }
       fs::CtlPrefill(s, cj, T, cfg->rms_eps);
       hin = ctl[0];
     }
@@ -1358,8 +1444,15 @@ struct Engine::Impl {
     const fs::SlotEntry* slot = d_tbl + slot_idx;
     const int* pos = d_step + kMaxB;
 
-    if (F.proj)  // q, read while the inputs are mixed
-      Prefetch(D(L.attn_q), L.attn_q.size_bytes);
+    // The visit before this one read q (and the controllers) beside its
+    // expert input; the first one reads q now.
+    const int vi = d_visit++;
+    if (F.proj) {
+      fs::TouchList tl;
+      tl.Add(vi == 0 ? D(L.attn_q) : D(L.attn_gate),
+             vi == 0 ? L.attn_q.size_bytes : L.attn_gate.size_bytes);
+      Prefetch(tl);
+    }
     // A. attention inputs
     const float* inp[3] = {cur, cur, cur};
     const bool three = msg || !swa;  // separate q / k / v inputs
@@ -1396,8 +1489,8 @@ struct Engine::Impl {
         cj.x[j] = inp[j];
         cj.msg[j] = msg + j * kEmbd;
         cj.down[j] = HW(c.down);
-        cj.gain[j] = HW(c.gain);
-        cj.forget[j] = HW(c.forget);
+        cj.gain[j] = ctl_half ? HW4(c.gain) : HW(c.gain);
+        cj.forget[j] = ctl_half ? HW4(c.forget) : HW(c.forget);
         cj.half = ctl_half;
         cj.g64[j] = d_g64 + j * 64;
         cj.out[j] = d_ctl + j * kEmbd;
@@ -1522,11 +1615,18 @@ struct Engine::Impl {
       }
     }
 
-    if (F.oproj)  // the output projection and the router, read during the
-                  // attention
-      Prefetch(D(L.attn_output), L.attn_output.size_bytes,
-               ctl_half ? HW(L.ffn_gate_inp) : nullptr,
-               ctl_half ? L.ffn_gate_inp.size_bytes / 2 : 0);
+    if (F.oproj && (swa || bucket_ctx < 8192)) {  // the output projection and
+                                                  // the router, read during the
+                                                  // attention (skip on deep
+                                                  // global visits where KV
+                                                  // traffic saturates DRAM and
+                                                  // evicts MALL)
+      fs::TouchList tl;
+      tl.Add(D(L.attn_output), L.attn_output.size_bytes);
+      if (ctl_half)
+        tl.Add(HW(L.ffn_gate_inp), L.ffn_gate_inp.size_bytes / 2);
+      Prefetch(tl);
+    }
     // C. conv + clip + KV write (in the attention launch for distinct
     // sessions' rows)
     fs::KvPrepArgs ka{};
@@ -1636,6 +1736,22 @@ struct Engine::Impl {
       pend.a = ca;
     }
 
+    // The next visit's q projection and attention-input controllers, read
+    // while this visit's expert input and router run.
+    if (vi + 1 < static_cast<int>(d_visits.size()) &&
+        lf[d_visits[vi + 1].ip].proj) {
+      const LayerWeights& N = w->layers[d_visits[vi + 1].ip];
+      fs::TouchList tl;
+      tl.Add(D(N.attn_q), N.attn_q.size_bytes);
+      if (ctl_half && d_visits[vi + 1].msg)
+        for (int j = 0; j < 3; ++j) {
+          const LoopController& c = N.loop[kStreamQ + j];
+          tl.Add(HW(c.down), c.down.size_bytes / 2);
+          tl.Add(HW4(c.gain), c.gain.size_bytes / 2);
+          tl.Add(HW4(c.forget), c.forget.size_bytes / 2);
+        }
+      Prefetch(tl);
+    }
     // F. MoE input
     if (!msg) {
       const float* nwp[1] = {DS(L.ffn_norm)};
@@ -1648,8 +1764,8 @@ struct Engine::Impl {
       cj.x[0] = d_mixf;
       cj.msg[0] = msg + 3 * kEmbd;
       cj.down[0] = HW(c.down);
-      cj.gain[0] = HW(c.gain);
-      cj.forget[0] = HW(c.forget);
+      cj.gain[0] = ctl_half ? HW4(c.gain) : HW(c.gain);
+      cj.forget[0] = ctl_half ? HW4(c.forget) : HW(c.forget);
       cj.half = ctl_half;
       cj.g64[0] = d_g64;
       cj.out[0] = d_ctl;
@@ -1674,12 +1790,15 @@ struct Engine::Impl {
     fs::Router(ds, HW(L.ffn_gate_inp), DS(L.exp_probs_b), d_h, d_rlog,
                d_counter, d_ids8, d_wts8, cfg->expert_weights_scale, nb,
                ctl_half);
-    // Many rows, a full chunk, or six or more consecutive rows of one session
-    // (which share most experts): each used expert's weights read once for all
-    // its pairs. Fewer rows, and other sessions' rows (which share fewer
-    // experts), run per pair.
+    // Many rows, a full chunk, or four or more consecutive rows of one session
+    // (which share most experts; six of several sessions): each used expert's
+    // weights read once for all its pairs. Fewer rows, and other sessions'
+    // decode rows (which share fewer experts), run per pair.
     if (F.moe >= 0 &&
-        (nb >= kChunk || (verify_mode && nb >= kGroupedVerifyRows))) {
+        (nb >= kChunk ||
+         (verify_mode &&
+          nb >= (verify_one_session ? kGroupedVerifyRows
+                                    : kGroupedBatchVerifyRows)))) {
       const int slots = std::min(E, 8 * nb);
       fs::MoeRouteGroup(ds, d_ids8, 8 * nb, d_groups);
       fs::MoeQuantGrouped(ds, F.moe, d_h, nb, kEmbd, d_groups);
@@ -1691,6 +1810,15 @@ struct Engine::Impl {
       fs::MoeDownGrouped(ds, F.moe, D(L.ffn_down_exps),
                          L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr,
                          d_groups, slots, d_wts8, d_moe_part, kEmbd);
+    } else if (F.moe >= 0 &&
+               fs::MoeGuDown(
+                   ds, F.moe, D(L.ffn_gate_up_exps),
+                   L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr,
+                   D(L.ffn_down_exps),
+                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, d_h,
+                   d_ids8, d_wts8, d_act8, d_moe_part, d_moe_cnt, nff, kEmbd,
+                   cfg->situ_beta, cfg->situ_linear_beta, nb)) {
+      // gate/up and down in one launch
     } else if (F.moe >= 0) {
       fs::MoeGu(ds, F.moe, D(L.ffn_gate_up_exps),
                 L.ffn_gate_up_scale ? DS(L.ffn_gate_up_scale) : nullptr, d_h,
@@ -1732,6 +1860,18 @@ struct Engine::Impl {
   void BuildDecode(int bucket_ctx) {
     float* cur = d_cur;
     pend.on = false;
+    // the visits in order (DLayer prefetches the next one's weights)
+    d_visits.clear();
+    d_visit = 0;
+    const int cs = static_cast<int>(cfg->core_start),
+              ce = static_cast<int>(cfg->core_end);
+    for (int ip = 0; ip < cs; ++ip)
+      d_visits.push_back({ip, false});
+    for (int pass = 0; pass < static_cast<int>(cfg->n_passes); ++pass)
+      for (int ip = cs; ip < ce; ++ip)
+        d_visits.push_back({ip, pass > 0});
+    for (int ip = ce; ip < static_cast<int>(cfg->n_phys); ++ip)
+      d_visits.push_back({ip, false});
     kk::EmbedRows(ds, static_cast<int>(w->token_embd.type), D(w->token_embd),
                   kEmbd, d_step, nb, cur, kEmbd);
     kk::RmsNorm(ds, cur, kEmbd, DS(w->token_embd_norm), cur, kEmbd, kEmbd, nb,
@@ -2134,6 +2274,7 @@ struct Engine::Impl {
               YieldRun* yr = nullptr) {
     T = static_cast<int>(tok.size());
     pos0 = static_cast<int>(ss.pos_);
+    run = yr;
     Check(hipMemcpyAsync(tok_d, tok.data(), tok.size() * 4,
                          hipMemcpyHostToDevice, s),
           "token copy");
@@ -2915,6 +3056,11 @@ void Engine::Decode(Session& s, std::int32_t token) {
     s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
   s.BackRows(s.pos_, s.pos_ + 1);
   impl_->Decode(s, token, &s.logits_);
+}
+
+void Engine::ReserveYieldSpill() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  impl_->EnsureSpill();
 }
 
 void Engine::Synchronize() {

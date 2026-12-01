@@ -7,11 +7,11 @@
   pkg-config,
   makeWrapper,
   icu,
-  curl,
   # Only for revisions before the Rust PNG encoder (the CI timing baseline).
   libpng,
   libjpeg,
   libwebp,
+  curl,
   libopus,
   libsndfile,
   soxr,
@@ -69,8 +69,14 @@ let
   hasRustAudio = builtins.pathExists (sourceRoot + "/src/core/audio_decode/Cargo.toml");
   # Before the Rust JPEG decoder, every build linked libjpeg-turbo.
   hasRustJpeg = builtins.pathExists (sourceRoot + "/src/core/jpeg_decode/Cargo.toml");
+  # Until its fixtures were committed, the JPEG decoder test wrote its cases
+  # and checked them with libjpeg-turbo.
+  hasJpegReference = builtins.pathExists (sourceRoot + "/tests/core/jpeg_reference.cpp");
   # Before the Rust PNG encoder, the image service and Qwen-Image linked libpng.
   hasRustPng = builtins.pathExists (sourceRoot + "/src/core/png/Cargo.toml");
+  # Before the Rust HTTP client fetched image URLs, models and the registry,
+  # every build linked libcurl.
+  hasRustHttp = builtins.pathExists (sourceRoot + "/src/core/image_fetch.hpp");
   # A store path has no Git metadata. A flake input or fetcher result still
   # names its commit (`dirtyRev` ends in "-dirty") or at least the hash of its
   # tree; a plain path names nothing.
@@ -174,10 +180,8 @@ stdenv.mkDerivation ({
 
   buildInputs = [
     icu
-    curl
     libwebp
     libopus
-    openssl
     ffmpeg-headless
     rocmPackages.clr
     rocmPackages.hipblas
@@ -187,9 +191,11 @@ stdenv.mkDerivation ({
     rocmPackages.rocwmma
     rocmPackages.rocblas
   ]
-  # The JPEG decoder test writes its cases and checks them with libjpeg-turbo.
-  ++ lib.optional (checked || !hasRustJpeg) libjpeg
+  # Only tests link OpenSSL: they diff Gufo's hashes against it.
+  ++ lib.optional checked openssl
+  ++ lib.optional ((checked && hasJpegReference) || !hasRustJpeg) libjpeg
   ++ lib.optional (!hasRustPng) libpng
+  ++ lib.optional (!hasRustHttp) curl
   ++ lib.optionals (!hasRustAudio) [
     libsndfile
     soxr

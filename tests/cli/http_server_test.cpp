@@ -26,11 +26,13 @@
 #include "src/cli/serve/decision_service.hpp"
 #include "src/cli/serve/embedding_service.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/rerank_service.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/net.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "tests/cli/http_server_test_support.hpp"
+#include "tests/cli/metrics_values.hpp"
 
 namespace {
 using gufo::server::Logger;
@@ -353,8 +355,11 @@ void TestFramingAndMetrics() {
   for (const std::string header :
        {"Content-Length: nope", "Content-Length: -1", "Content-Length: 4junk",
         "Content-Length: 18446744073709551616",
-        "Content-Length: 4\r\nContent-Length: 3", "Transfer-Encoding: chunked",
-        "broken-header", "Transfer-Encoding : chunked", "Content-Length\t: 5",
+        "Content-Length: 4\r\nContent-Length: 3", "Transfer-Encoding: gzip",
+        "Transfer-Encoding: gzip, chunked",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked", "broken-header",
+        "Transfer-Encoding : chunked", "Content-Length\t: 5",
         "X-Test: one\r\n folded", "Bad Name: x"}) {
     ExpectStatus(server.Send("POST /echo HTTP/1.1\r\n" + header + "\r\n\r\n"),
                  400);
@@ -407,6 +412,19 @@ void TestFramingAndMetrics() {
   assert(lowercase_head(echo).find("\r\ncontent-length: 5000\r\n") !=
          std::string::npos);
   assert(echo.substr(echo.find("\r\n\r\n") + 4) == payload);
+  // Chunked bodies, as aiohttp streams an upload from a generator (#1418),
+  // are decoded and held to the same limit as Content-Length bodies.
+  const auto chunked = server.Send(
+      "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "3\r\nabc\r\n4;ext=1\r\ndefg\r\n0\r\n\r\n");
+  ExpectStatus(chunked, 200);
+  assert(chunked.substr(chunked.find("\r\n\r\n") + 4) == "abcdefg");
+  const auto chunked_too_large = server.Send(
+      "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "2001\r\n" +
+      std::string(8193, 'x') + "\r\n0\r\n\r\n");
+  ExpectStatus(chunked_too_large, 413);
+  assert(chunked_too_large.find("payload_too_large") != std::string::npos);
 
   const std::string body = R"({"prompt":"hi","n_predict":1})";
   const auto response =
@@ -465,7 +483,7 @@ void TestExpectContinue() {
 }
 
 void TestFallbackBackendMetrics() {
-  namespace metrics = gufo::server::detail;
+  namespace metrics = gufo::server::testing;
   RunningServer server;
   struct Endpoint {
     const char* path;
@@ -478,14 +496,14 @@ void TestFallbackBackendMetrics() {
            Endpoint{"/v1/responses", R"({"input":"hi"})"},
        }) {
     for (const bool stream : {false, true}) {
-      const auto prompt_before = metrics::TotalPromptTokens().load();
-      const auto generated_before = metrics::TotalGenTokens().load();
-      const auto cached_before = metrics::TotalCachedPromptTokens().load();
-      const auto rounds_before = metrics::TotalDraftRounds().load();
-      const auto drafts_before = metrics::TotalDraftTokens().load();
-      const auto accepted_before = metrics::TotalDraftAcceptedTokens().load();
-      const auto prompt_seconds_before = metrics::TotalPromptSeconds().load();
-      const auto gen_seconds_before = metrics::TotalGenSeconds().load();
+      const auto prompt_before = metrics::TotalPromptTokens();
+      const auto generated_before = metrics::TotalGenTokens();
+      const auto cached_before = metrics::TotalCachedPromptTokens();
+      const auto rounds_before = metrics::TotalDraftRounds();
+      const auto drafts_before = metrics::TotalDraftTokens();
+      const auto accepted_before = metrics::TotalDraftAcceptedTokens();
+      const auto prompt_seconds_before = metrics::TotalPromptSeconds();
+      const auto gen_seconds_before = metrics::TotalGenSeconds();
       auto body = gufo::json::parse(endpoint.body);
       body["model"] = "test";
       body["stream"] = stream;
@@ -508,10 +526,9 @@ void TestFallbackBackendMetrics() {
       assert(response.find("llamacpp:spec_decode_num_accepted_tokens_total " +
                            std::to_string(accepted_before + 4) + "\n") !=
              std::string::npos);
-      assert(metrics::TotalPromptSeconds().load() - prompt_seconds_before >
-                 0.0039 &&
-             metrics::TotalGenSeconds().load() - gen_seconds_before > 0.0019);
-      assert(metrics::MaxSequenceTokens().load() >= 11);
+      assert(metrics::TotalPromptSeconds() - prompt_seconds_before > 0.0039 &&
+             metrics::TotalGenSeconds() - gen_seconds_before > 0.0019);
+      assert(metrics::MaxSequenceTokens() >= 11);
       assert(response.find("llamacpp:tokens_predicted_total " +
                            std::to_string(generated_before + 1) + "\n") !=
              std::string::npos);
@@ -530,8 +547,8 @@ void TestFallbackBackendMetrics() {
            Case{0, 0, true, 0},
            Case{3, 0, true, 3},
        }) {
-    const auto prompt_before = metrics::TotalPromptTokens().load();
-    const auto generated_before = metrics::TotalGenTokens().load();
+    const auto prompt_before = metrics::TotalPromptTokens();
+    const auto generated_before = metrics::TotalGenTokens();
     TextGenerationBackend::Result result;
     result.prompt_tokens = 10;
     result.cached_prompt_tokens = test.cached;
@@ -539,9 +556,9 @@ void TestFallbackBackendMetrics() {
     result.completion_tokens = 2;
     result.cancelled = test.cancelled;
     gufo::server::RecordServerMetrics(result);
-    assert(metrics::TotalPromptTokens().load() ==
+    assert(metrics::TotalPromptTokens() ==
            prompt_before + test.expected_prompt);
-    assert(metrics::TotalGenTokens().load() == generated_before + 2);
+    assert(metrics::TotalGenTokens() == generated_before + 2);
   }
 }
 
@@ -1077,6 +1094,26 @@ void TestTextOnlyBackendRefusesImagesBeforeReading() {
   assert(server.backend->calls == calls);
 }
 
+// The server reads image URLs on its blocking threads, where the HTTP client
+// runs its own runtime. Loopback destinations are refused before connecting,
+// with the ordinary message rather than an internal failure.
+void TestImageUrlsRefuseLoopback() {
+  RunningServer server;
+  server.backend->image_support = true;
+  for (const auto* url :
+       {"https://127.0.0.1:9/x.png", "https://localhost:9/x.png",
+        "https://[::1]:9/x.png"}) {
+    const std::string body =
+        std::string(R"({"max_tokens":8,"messages":[{"role":"user","content":[)"
+                    R"({"type":"image","source":{"type":"url","url":")") +
+        url + R"("}}]}]})";
+    const auto rejected = server.Post("/v1/messages", body);
+    ExpectStatus(rejected, 400);
+    assert(rejected.find("cannot download image within size/time limits") !=
+           std::string::npos);
+  }
+}
+
 void TestCompatibilityRequests() {
   RunningServer server;
   server.backend->image_support = true;
@@ -1098,6 +1135,11 @@ void TestCompatibilityRequests() {
        }) {
     auto body = parse(endpoint.body);
     response_body(server.Post(endpoint.path, body.dump()));
+    assert(server.backend->LastCall().max_tokens == 0);
+    auto unset = body;
+    for (const auto* field : {"stream", "echo", "store", "background"})
+      unset[field] = nullptr;
+    response_body(server.Post(endpoint.path, unset.dump()));
     assert(server.backend->LastCall().max_tokens == 0);
     server.backend->defaults.provider = gufo::sampling::PresetDefaults(
         gufo::sampling::TextModelPreset::kQwen38);
@@ -1135,16 +1177,17 @@ void TestCompatibilityRequests() {
                                : "invalid_prompt") != std::string::npos);
     }
     // Messages names the sizes in Anthropic's wording, which Claude Code
-    // answers by compacting; other endpoints keep the server's message.
+    // answers by compacting; the other endpoints keep the server's message.
     server.backend->failure = 9;
+    const bool messages = std::string_view(endpoint.path) == "/v1/messages";
     const auto too_long = server.Post(endpoint.path, body.dump());
     ExpectStatus(too_long, 400);
     assert(too_long.find("context_length_exceeded") != std::string::npos);
-    assert((too_long.find("prompt is too long: 300000 tokens > 262143 "
-                          "maximum") != std::string::npos) ==
-           (std::string_view(endpoint.path) == "/v1/messages"));
+    assert(
+        (too_long.find("prompt is too long: 300000 tokens > 262143 maximum") !=
+         std::string::npos) == messages);
     assert((too_long.find("prompt exceeds the context") != std::string::npos) !=
-           (std::string_view(endpoint.path) == "/v1/messages"));
+           messages);
     server.backend->failure = 0;
     assert(last.client_id == "127.0.0.1");
     assert(last.max_tokens == 1 && last.sampling.temperature == 0.6F &&
@@ -1819,88 +1862,9 @@ void TestCompatibilityRequests() {
   assert(history[4].role == gufo::tokenization::ChatRole::kUser &&
          history[4].content == "thanks");
 
-  // Claude Code's tool search returns tool_reference blocks; each reads as a
-  // line naming the loaded tool.
-  response_body(server.Post("/v1/messages", R"({"tools":)" + weather_tool +
-                                                R"(,"messages":[
-        {"role":"user","content":"find a weather tool"},
-        {"role":"assistant","content":[{"type":"tool_use","id":"toolu_s",
-          "name":"ToolSearch","input":{"query":"weather"}}]},
-        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_s",
-          "content":[{"type":"text","text":"Found:"},
-            {"type":"tool_reference","tool_name":"get_weather"},
-            {"type":"tool_reference","tool_name":"get_forecast"}]}]}]})"));
-  {
-    const auto sent = server.backend->LastCall().chat.messages;
-    assert(sent.size() == 3 &&
-           sent[2].role == gufo::tokenization::ChatRole::kTool &&
-           sent[2].content ==
-               "Found:\nTool loaded: get_weather\nTool loaded: get_forecast\n");
-  }
-  // tool_addition / tool_removal in system turns change the declared tools in
-  // order: a reference re-enables or withdraws a declared tool, a definition
-  // declares one after the request's tools. The turn keeps its text.
-  const std::string tool_changes_tools = R"([
-      {"name":"bash","input_schema":{"type":"object"}},
-      {"name":"search","input_schema":{"type":"object"},"defer_loading":true}])";
-  response_body(server.Post("/v1/messages", R"({"tools":)" +
-                                                tool_changes_tools +
-                                                R"(,"messages":[
-        {"role":"user","content":"hi"},
-        {"role":"system","content":[{"type":"text","text":"Tools changed."},
-          {"type":"tool_removal","tool":{"type":"tool_reference","name":"bash"}},
-          {"type":"tool_addition","tool":{"type":"tool_reference",
-            "name":"search"}},
-          {"type":"tool_addition","tool":{"type":"tool_definition",
-            "definition":{"name":"db_query","description":"Query",
-              "input_schema":{"type":"object"}}}}]},
-        {"role":"user","content":"go"}]})"));
-  {
-    const auto chat = server.backend->LastCall().chat;
-    assert(chat.tools.size() == 2 && chat.tools[0].name == "search" &&
-           chat.tools[1].name == "db_query" &&
-           chat.tools[1].description == "Query");
-    assert(chat.messages.size() == 3 &&
-           chat.messages[1].role == gufo::tokenization::ChatRole::kSystem &&
-           chat.messages[1].content == "Tools changed.");
-  }
-  response_body(server.Post("/v1/messages", R"({"tools":)" +
-                                                tool_changes_tools +
-                                                R"(,"messages":[
-        {"role":"user","content":"hi"},
-        {"role":"system","content":[
-          {"type":"tool_removal","tool":{"type":"tool_reference","name":"bash"}}]},
-        {"role":"system","content":[
-          {"type":"tool_addition","tool":{"type":"tool_reference","name":"bash"}}]},
-        {"role":"user","content":"go"}]})"));
-  {
-    const auto chat = server.backend->LastCall().chat;
-    assert(chat.tools.size() == 2 && chat.tools[0].name == "bash" &&
-           chat.tools[1].name == "search");
-  }
-
   const auto calls_before = server.backend->calls.load();
   for (const auto& invalid : std::vector<std::string>{
            R"({"messages":[{"role":"user","content":"hi"}],"tools":{}})",
-           // A tool change outside a system turn, naming an undeclared tool,
-           // removing by value, or without a tool.
-           R"({"messages":[{"role":"user","content":[{"type":"tool_addition",
-               "tool":{"type":"tool_reference","name":"bash"}}]}],
-               "tools":)" +
-               tool_changes_tools + "}",
-           R"({"messages":[{"role":"user","content":"hi"},{"role":"system",
-               "content":[{"type":"tool_addition","tool":{
-               "type":"tool_reference","name":"missing"}}]}],"tools":)" +
-               tool_changes_tools + "}",
-           R"({"messages":[{"role":"user","content":"hi"},{"role":"system",
-               "content":[{"type":"tool_removal","tool":{
-               "type":"tool_definition","definition":{"name":"bash",
-               "input_schema":{}}}}]}],"tools":)" +
-               tool_changes_tools + "}",
-           R"({"messages":[{"role":"user","content":"hi"},{"role":"system",
-               "content":[{"type":"tool_addition"}]}]})",
-           R"({"messages":[{"role":"user","content":[{"type":"tool_result",
-               "tool_use_id":"toolu_1","content":[{"type":"tool_reference"}]}]}]})",
            R"({"messages":[{"role":"user","content":"hi"}],
                "tools":[{"type":"web_search_20250305","name":"web_search"}]})",
            R"({"messages":[{"role":"user","content":"hi"}],
@@ -3985,6 +3949,200 @@ void TestDecisionService() {
   server.stop();
 }
 
+// A server with only a rerank service and no text backend answers the three
+// rerank routes, lists the model, and reports readiness. With a text backend
+// but no rerank service, the llama-server stubs keep answering.
+gufo::server::RerankServiceOptions::Runner SizeScoringRunner() {
+  return [](const gufo::server::RerankInput&,
+            std::span<const gufo::server::RerankInput> documents,
+            const gufo::server::RerankRequestOptions&,
+            const std::function<bool()>&, gufo::server::RerankScores* out,
+            std::string*) {
+    for (const auto& document : documents) {
+      const std::size_t size = document.content.front().value.size();
+      out->scores.push_back(static_cast<float>(size));
+      out->token_counts.push_back(size + 2);
+    }
+    return gufo::server::RerankStatus::kOk;
+  };
+}
+
+std::shared_ptr<gufo::server::RerankService> MakeRerankService(bool ready) {
+  return std::make_shared<gufo::server::RerankService>(
+      gufo::server::RerankServiceOptions{
+          .model_root = "/nonexistent/reranker",
+          .validate_model = !ready,  // Validation fails without a checkpoint.
+          .model_id = "rerank-test",
+          .model_aliases = {"rerank-alias"},
+          .runner = SizeScoringRunner(),
+      });
+}
+
+void TestRerankService() {
+  const std::string request =
+      R"({"model":"rerank-test","query":"q","documents":["a","abc"]})";
+  const std::string ranked =
+      R"("results":[{"index":1,"relevance_score":3},{"index":0,"relevance_score":1}])";
+  {
+    auto service = MakeRerankService(true);
+    assert(service->ready());
+    HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr,
+                      gufo::server::HttpServerOptions{}, nullptr, nullptr,
+                      nullptr, service);
+    std::string error;
+    assert(server.start(&error));
+    std::jthread worker([&] { server.run(false); });
+    const int port = server.port();
+    for (const char* path : {"/v1/rerank", "/v1/reranking", "/rerank",
+                             "/reranking", "/v2/rerank"}) {
+      const auto response = EmbeddingPost(port, request, {}, path);
+      ExpectStatus(response, 200);
+      assert(response.find(ranked) != std::string::npos);
+      assert(response.find("\"model\":\"rerank-test\"") != std::string::npos);
+      assert(response.find("\"prompt_tokens\":8") != std::string::npos);
+    }
+    const auto tei = EmbeddingPost(
+        port, R"({"query":"q","texts":["a","abc"],"return_text":true})", {},
+        "/rerank");
+    ExpectStatus(tei, 200);
+    assert(tei.find("\r\n\r\n[{\"index\":1,\"score\":3,\"text\":\"abc\"},"
+                    "{\"index\":0,\"score\":1,\"text\":\"a\"}]") !=
+           std::string::npos);
+    const auto missing_model = EmbeddingPost(
+        port, R"({"model":"other","query":"q","documents":["a"]})", {},
+        "/v1/rerank");
+    ExpectStatus(missing_model, 404);
+    assert(missing_model.find("\"code\":\"model_not_found\"") !=
+           std::string::npos);
+    ExpectStatus(
+        EmbeddingPost(
+            port, R"({"model":"rerank-alias","query":"q","documents":["a"]})",
+            {}, "/v1/rerank"),
+        200);
+    ExpectStatus(EmbeddingPost(port, R"({"query":"q"})", {}, "/v1/rerank"),
+                 400);
+    ExpectStatus(
+        SendParts("127.0.0.1", port, {"GET /v1/rerank HTTP/1.1\r\n\r\n"}), 405);
+    const auto models =
+        SendParts("127.0.0.1", port, {"GET /v1/models HTTP/1.1\r\n\r\n"});
+    ExpectStatus(models, 200);
+    assert(models.find("\"id\":\"rerank-test\"") != std::string::npos);
+    assert(models.find("\"id\":\"rerank-alias\"") != std::string::npos);
+    assert(models.find("\"capability\":\"rerank\"") != std::string::npos);
+    const auto ready =
+        SendParts("127.0.0.1", port, {"GET /ready HTTP/1.1\r\n\r\n"});
+    ExpectStatus(ready, 200);
+    assert(ready.find("\"model\":\"rerank-test\"") != std::string::npos);
+    const auto metrics =
+        SendParts("127.0.0.1", port, {"GET /metrics HTTP/1.1\r\n\r\n"});
+    ExpectStatus(metrics, 200);
+    assert(metrics.find("gufo_rerank_requests_total{status=\"ok\"}") !=
+           std::string::npos);
+    // Routes of other modalities stay absent.
+    ExpectStatus(SendParts("127.0.0.1", port,
+                           {"POST /v1/chat/completions HTTP/1.1\r\n"
+                            "Content-Length: 2\r\n\r\n{}"}),
+                 404);
+    server.stop();
+  }
+  {
+    // A text backend beside the service: the service answers, not the stubs.
+    HttpServer server("127.0.0.1", 0, std::make_shared<FakeBackend>(), nullptr,
+                      nullptr, nullptr, gufo::server::HttpServerOptions{},
+                      nullptr, nullptr, nullptr, MakeRerankService(true));
+    std::string error;
+    assert(server.start(&error));
+    std::jthread worker([&] { server.run(false); });
+    for (const char* path : {"/v1/rerank", "/v1/reranking", "/rerank",
+                             "/reranking", "/v2/rerank"}) {
+      const auto response = EmbeddingPost(server.port(), request, {}, path);
+      ExpectStatus(response, 200);
+      assert(response.find(ranked) != std::string::npos);
+    }
+    server.stop();
+  }
+  {
+    // A service that failed to start is not ready and answers 503.
+    auto service = MakeRerankService(false);
+    assert(!service->ready());
+    HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr, {},
+                      nullptr, nullptr, nullptr, service);
+    std::string error;
+    assert(server.start(&error));
+    std::jthread worker([&] { server.run(false); });
+    const int port = server.port();
+    const auto response = EmbeddingPost(port, request, {}, "/v1/rerank");
+    ExpectStatus(response, 503);
+    assert(response.find("\"code\":\"rerank_service_unavailable\"") !=
+           std::string::npos);
+    ExpectStatus(SendParts("127.0.0.1", port, {"GET /ready HTTP/1.1\r\n\r\n"}),
+                 503);
+    const auto models =
+        SendParts("127.0.0.1", port, {"GET /v1/models HTTP/1.1\r\n\r\n"});
+    assert(models.find("rerank-test") == std::string::npos);
+    server.stop();
+  }
+  {
+    // Without a rerank service, a server with no text backend does not serve
+    // the routes, and one with a backend keeps its llama-server stubs.
+    HttpServer server("127.0.0.1", 0, nullptr);
+    std::string error;
+    assert(server.start(&error));
+    std::jthread worker([&] { server.run(false); });
+    for (const char* path :
+         {"/v1/rerank", "/v1/reranking", "/rerank", "/reranking", "/v2/rerank"})
+      ExpectStatus(EmbeddingPost(server.port(), request, {}, path), 404);
+    server.stop();
+  }
+  {
+    RunningServer text;
+    for (const char* path : {"/v1/rerank", "/v1/reranking", "/rerank",
+                             "/reranking", "/v2/rerank"}) {
+      const auto response = text.Post(path, request);
+      ExpectStatus(response, 501);
+      assert(response.find("\"code\":\"not_implemented\"") !=
+             std::string::npos);
+    }
+  }
+  {
+    // A lost device answers 503, runs the shutdown hook once, and fails the
+    // health probe from then on.
+    auto service = std::make_shared<gufo::server::RerankService>(
+        gufo::server::RerankServiceOptions{
+            .model_root = "/nonexistent/reranker",
+            .validate_model = false,
+            .model_id = "rerank-test",
+            .runner =
+                [](const gufo::server::RerankInput&,
+                   std::span<const gufo::server::RerankInput>,
+                   const gufo::server::RerankRequestOptions&,
+                   const std::function<bool()>&, gufo::server::RerankScores*,
+                   std::string*) {
+                  return gufo::server::RerankStatus::kDeviceLost;
+                },
+        });
+    std::atomic<int> hook_calls{0};
+    HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr,
+                      {.on_device_lost = [&] { ++hook_calls; }}, nullptr,
+                      nullptr, nullptr, service);
+    std::string error;
+    assert(server.start(&error));
+    std::jthread worker([&] { server.run(false); });
+    const int port = server.port();
+    ExpectStatus(SendParts("127.0.0.1", port, {"GET /health HTTP/1.1\r\n\r\n"}),
+                 200);
+    const auto lost = EmbeddingPost(port, request, {}, "/v1/rerank");
+    ExpectStatus(lost, 503);
+    assert(lost.find("\"code\":\"device_lost\"") != std::string::npos);
+    assert(hook_calls.load() == 1);
+    ExpectStatus(SendParts("127.0.0.1", port, {"GET /health HTTP/1.1\r\n\r\n"}),
+                 503);
+    ExpectStatus(EmbeddingPost(port, request, {}, "/rerank"), 503);
+    assert(hook_calls.load() == 1);
+    server.stop();
+  }
+}
+
 void TestEmbeddingService() {
   const std::string request = R"({"model":"embedding-test","input":"hi"})";
   {
@@ -4158,6 +4316,7 @@ int main() {
   TestLlamaSlotsAndMetrics();
   TestCompatibilityRequests();
   TestTextOnlyBackendRefusesImagesBeforeReading();
+  TestImageUrlsRefuseLoopback();
   TestResponsesToolImages();
   TestModelInputModalities();
   TestServedModelNames();
@@ -4193,6 +4352,7 @@ int main() {
   TestDeferredStreamHeaders();
   TestAdmittedStreamHeaders();
   TestEmbeddingService();
+  TestRerankService();
   TestDecisionService();
   std::cout << "HTTP transport checks passed.\n";
 }

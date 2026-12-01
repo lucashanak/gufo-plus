@@ -99,6 +99,8 @@ public:
     return prompt_budget;
   }
   std::optional<PromptAdmissionBudget> prompt_budget;
+  std::optional<SharedState> shared_state() const override { return shared; }
+  std::optional<SharedState> shared;
   std::string model_path() const override { return served_path; }
   std::string build_info() const override { return served_build; }
   std::string served_path;
@@ -194,10 +196,11 @@ public:
     last_cache_persist = cache_persist;
     if (failure == 1)
       throw std::length_error("context exceeded");
-    if (failure == 9)
-      throw gufo::PromptTooLong(300000, 262143, "prompt exceeds the context");
     if (failure == 2)
       throw std::invalid_argument("invalid prompt");
+    if (failure == 9)
+      throw gufo::core::PromptTooLong(300000, 262143,
+                                      "prompt exceeds the context");
     // A failed probe: the scheduler reports device loss from then on.
     if (failure == 3) {
       lost = true;
