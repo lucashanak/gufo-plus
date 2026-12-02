@@ -2,49 +2,78 @@
 
 A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`, 128 GiB). It tracks upstream and carries work that has not been merged there yet; finished pieces are sent upstream as pull requests.
 
+**Current branch: [`fork/v038`](https://github.com/lucashanak/gufo-plus/tree/fork/v038)**, which is upstream `main` after v0.38.1 (db0e5e13) plus the changes below. It is the build that runs in production here.
+
 ## What this fork adds
 
-- **Exact outputs.** Qwen3.8 Flash-Next gives the same tokens regardless of batch size, how a prompt is split into prefill passes, position, context length or timing. A full 149-question suite produces the identical 133,578 tokens on every build since the exactness fixes.
-- **GGUF formats.** Every GGML block format opens and dequantizes; Flash-Next loads llama.cpp and Unsloth mixes (IQ1–IQ4, Q2_K–Q6_K, Q4_0/Q4_1/Q5_0/Q5_1, IQ4_NL, Q8_0) in decode, with WMMA prefill for the common expert formats.
-- **Flash-Next speed.** Faster prefill (routed experts, fused DeltaNet, 16,384-row passes, WMMA indexer), faster single-user and 8-session decode, confidence-gated MTP chains, and waits that do not spin a CPU core (on Strix Halo a busy core takes package power from the GPU).
-- **8-bit K/V that grows.** K/V rows in 8 bits with an F16 scale per 16 values, mapped in 2 MiB chunks as a session grows and capped by `--kv-cache-bytes`: 8 sessions × 262,144 tokens in a 20 GiB budget.
-- **BF16 HC inject fix.** Models that store the HC inject rows in BF16 (for example Swift 1.5 GGUFs) produced garbage for prompts of 96+ tokens; inject rows are now widened to F32 at load.
-- **Fine-tuned MTP head for Swift 1.5.** Swift ships the base model's MTP head; a head trained on Swift's own outputs raises draft acceptance by 4–6 points (+3–5 % decode) with byte-identical outputs.
-- **Serving.** `--reasoning-budget-fraction` (thinking budget as a share of `max_tokens`, with Qwen's wrap-up), model-chosen prefill budget beside active decoders, cache checkpoints that do not split long passes.
-- **Qwen3.6-35B-A3B / Ornith 1.5 35B** with native MTP, history drafting and DFlash2 next to MTP (extension `qwen36_35b_a3b`).
+- **Exact outputs, also on ROCm 10.1.**
+  - Qwen3.8 Flash-Next gives the same tokens regardless of batch size, how a prompt is split into prefill passes, position, context length or timing.
+  - ROCm 10.1's new offload driver re-optimizes device code with full LTO, which reorders fast-math arithmetic. This fork builds HIP with `--no-offload-new-driver` and pins a few kernels, so ROCm 10.1 output is byte-identical to ROCm 7.2.
+  - Every upstream merge is gated on byte-identical greedy output across all production models.
+- **Flash-Next expert formats.** Decode handles 18 expert formats found in llama.cpp and Unsloth mixes (IQ1–IQ4, IQ4_NL, Q2_K–Q6_K, Q4_0/Q4_1/Q5_0/Q5_1, Q8_0), with WMMA prefill for the common ones.
+- **Flash-Next speed.**
+  - Long prompt-lookup copies are verified 64 rows wide and extended by derived lookup, which speeds up code rewrites severalfold over plain decode.
+  - The draft head reads a vocabulary subset, and the IQ4_XS HC path is fused.
+  - Prefill waits sleep instead of spinning a CPU core. On Strix Halo a busy core takes package power from the GPU, which matters at a power limit.
+- **8-bit K/V rows.** Flash-Next and Qwen3.8-27B store K/V in 8 bits with an F16 scale per 16 values, inside upstream's growing K/V regions. 27B verifies drafts through shared-row 8-bit attention (+8 % decode at 39K context).
+- **Page pool that leaves the page cache alone.** State page reclaim pauses while the evicted page cache is being read back (upstream PR #1363).
+- **Fine-tuned MTP head for Swift 1.5.** Swift ships the base model's MTP head. A head trained on Swift's own outputs raises draft acceptance by 4–6 points (+3–5 % decode), with byte-identical outputs.
+- **Qwen3.6-35B-A3B / Ornith 1.5 35B** (extension `qwen36_35b_a3b`).
+  - Native MTP, history drafting and DFlash2 next to MTP.
+  - 8-bit K/V capped by `--kv-cache-bytes`.
+  - A fused decode MoE prologue (+3 %).
+- **Serving.**
+  - `--reasoning-budget-fraction` sets the thinking budget as a share of `max_tokens`, with Qwen's wrap-up.
+  - `POST /v1/messages/render` shows the prompt that an Anthropic Messages request becomes.
 
 ## Results
 
-149-question quality suite on one Strix Halo, 8 sessions, MTP:
+149-question quality suite on one Strix Halo, 8 sessions, speculative decoding on:
 
 | Model | IQ | Suite time | Tokens |
 | --- | ---: | ---: | ---: |
-| Swift 1.5 Qwen3.8 Flash-Next IQ4_XS + fine-tuned MTP head | 95.3 | **1,094 s** | 82,267 |
-| Qwen3.8 Flash-Next, v3 recipe | 95.3 | 1,420 s | 133,578 |
+| Swift 1.5 Qwen3.8 Flash-Next IQ4_XS + fine-tuned MTP head | 95.3 | **957 s** | 82,267 |
+| Ornith 1.5 35B Q6dense | 90.6 | 951 s | 125,223 |
+| Qwen3.8 Flash-Next, v3 recipe | 95.3 | 1,361 s | 133,578 |
 | Halogen (closed source), same machine | 95.3 | 1,789 s | 136,589 |
+
+The scores use the suite's original answer keys. `fork/v038` produces byte-identical outputs to these runs.
 
 ## Upstream status
 
 | PR | Change | State |
 | --- | --- | --- |
-| [#875](https://github.com/gufo-org/gufo/pull/875) | Prefill rows independent of the pass route | merged |
-| [#876](https://github.com/gufo-org/gufo/pull/876) | Dense sweep of pre-budget rows in budget-crossing chains | merged |
-| [#877](https://github.com/gufo-org/gufo/pull/877) | Four-token prefill alignment | open |
-| [#881](https://github.com/gufo-org/gufo/pull/881) | Idle-spill polling backoff | merged |
-| [#882](https://github.com/gufo-org/gufo/pull/882) | Confidence-gated MTP chains | merged |
-| [#884](https://github.com/gufo-org/gufo/pull/884) | Q8_0 PLE n-gram tables | merged |
-| [#890](https://github.com/gufo-org/gufo/pull/890) | Register-resident routed prefill experts | merged |
-| [#893](https://github.com/gufo-org/gufo/pull/893) | 8-bit growing K/V | open |
-| [#894](https://github.com/gufo-org/gufo/pull/894) | One-launch decode HC mixer | merged |
-| [#895](https://github.com/gufo-org/gufo/pull/895) | Fused prefill DeltaNet | merged |
-| [#930](https://github.com/gufo-org/gufo/pull/930) | Every GGML block format in core | merged |
-| [#933](https://github.com/gufo-org/gufo/pull/933) | 16,384-row prefill passes with grouped GEMM rasters | merged (passes later back to 4,096 upstream, #954; this fork keeps 16,384) |
-| [#950](https://github.com/gufo-org/gufo/pull/950) | BF16 HC inject rows widened to F32 | open |
-| [#961](https://github.com/gufo-org/gufo/pull/961) | Wide verification of long prompt-lookup copies | open |
-| [#962](https://github.com/gufo-org/gufo/pull/962) | Prefill waits asleep instead of spinning | open |
-| [#963](https://github.com/gufo-org/gufo/pull/963) | In-pass grid checkpoints | open |
+| [#875](https://github.com/gufo-org/gufo/pull/875) | Prefill rows independent of the pass route | merged, v0.28.1 |
+| [#882](https://github.com/gufo-org/gufo/pull/882) | Confidence-gated MTP chains | merged, v0.28.1 |
+| [#876](https://github.com/gufo-org/gufo/pull/876) | Dense sweep of pre-budget rows in budget-crossing chains | merged, v0.29.0 |
+| [#877](https://github.com/gufo-org/gufo/pull/877) | Four-token prefill alignment, disk readahead progress | merged, v0.29.0 |
+| [#881](https://github.com/gufo-org/gufo/pull/881) | Idle-spill polling backoff | merged, v0.29.0 |
+| [#883](https://github.com/gufo-org/gufo/pull/883) | Every GGML block format in core | merged as [#930](https://github.com/gufo-org/gufo/pull/930), v0.29.0 |
+| [#884](https://github.com/gufo-org/gufo/pull/884) | Q8_0 PLE n-gram tables | merged, v0.29.0 |
+| [#890](https://github.com/gufo-org/gufo/pull/890) | Register-resident routed prefill experts | merged, v0.29.0 |
+| [#891](https://github.com/gufo-org/gufo/pull/891) | 16,384-row prefill passes | merged as [#933](https://github.com/gufo-org/gufo/pull/933), v0.29.0 |
+| [#894](https://github.com/gufo-org/gufo/pull/894) | One-launch decode HC mixer | merged, v0.29.0 |
+| [#895](https://github.com/gufo-org/gufo/pull/895) | Fused prefill DeltaNet | merged, v0.29.0 |
+| [#950](https://github.com/gufo-org/gufo/pull/950) | BF16 HC inject rows widened to F32 | merged, v0.29.0 |
+| [#961](https://github.com/gufo-org/gufo/pull/961) | Long prompt-lookup copies verified in one wide pass | merged, v0.29.0 |
+| [#990](https://github.com/gufo-org/gufo/pull/990) | IQ4 small-batch K-quant steps without ROCm 10.1 spills | merged, v0.29.0 |
+| [#992](https://github.com/gufo-org/gufo/pull/992) | Wide prompt-lookup verification for Qwen3.8-27B | merged, v0.29.0 |
+| [#993](https://github.com/gufo-org/gufo/pull/993) | Draft hidden row counted in session bytes | merged, v0.29.0 |
+| [#963](https://github.com/gufo-org/gufo/pull/963) | Prompt checkpoints inside prefill passes | merged, v0.30.0 |
+| [#1404](https://github.com/gufo-org/gufo/pull/1404) | Messages `tool_reference` results and mid-session tool changes | merged, v0.38.0 |
+| [#1438](https://github.com/gufo-org/gufo/pull/1438) | Over-long Messages prompts answered in Anthropic's prompt-too-long wording | merged, v0.38.0 |
+| [#1440](https://github.com/gufo-org/gufo/pull/1440) | Tool call marker banned under `tool_choice` none | merged, v0.38.0 |
+| [#1439](https://github.com/gufo-org/gufo/pull/1439) | `response_format` with a root `anyOf` of objects; typeless `const`/`enum` | merged, after v0.38.1 |
+| [#1363](https://github.com/gufo-org/gufo/pull/1363) | State page reclaim braked by page-cache refaults | open |
+| [#1437](https://github.com/gufo-org/gufo/pull/1437) | GPU TLB flush after every remap settle | closed; upstream's [#1429](https://github.com/gufo-org/gufo/pull/1429) (v0.38.0) fixes the same fault |
+| [#893](https://github.com/gufo-org/gufo/pull/893) | 8-bit growing K/V | closed; growth is upstream (#1251, #1258), 8-bit rows stay here |
+| [#878](https://github.com/gufo-org/gufo/pull/878) | `--reasoning-budget-fraction` | closed (`--reasoning-budget` covers it upstream); kept here |
+| [#879](https://github.com/gufo-org/gufo/pull/879) | Model-chosen prefill budget | closed; superseded by upstream's layer-split prefill |
+| [#892](https://github.com/gufo-org/gufo/pull/892), [#962](https://github.com/gufo-org/gufo/pull/962) | Prefill waits without busy-polling | closed (~1 % slower serve prefill at stock ~141 W; upstream [#987](https://github.com/gufo-org/gufo/issues/987) tracks enabling it on power-limited hosts); kept here for a 120 W package limit |
+| [#880](https://github.com/gufo-org/gufo/pull/880) | Grid checkpoints keep long passes whole | closed (slower partial restores); replaced by #963 |
+| [#985](https://github.com/gufo-org/gufo/pull/985) | Four-token passes and checkpoints | closed as a duplicate of #877 |
 
-This branch is rebased onto upstream `main` after the extension migration (#935). Building, running and model documentation are the same as upstream; the original README follows.
+Building, running and model documentation are the same as upstream; the original README follows.
 
 ---
 
