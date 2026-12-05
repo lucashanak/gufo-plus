@@ -86,6 +86,7 @@ gufo_extension_target(
     kernels/rocm/stages.cpp
     weight_source.cpp
     dflash2.cpp
+    draft_extension.cpp
     engine.cpp
     runner.cpp
     drivers.cpp

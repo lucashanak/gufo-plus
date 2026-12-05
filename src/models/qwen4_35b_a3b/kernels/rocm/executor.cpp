@@ -1767,8 +1767,8 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
   if (ids.empty())
     return true;
   if (session.owner_ != this || session.mtp_.draft_rows == nullptr ||
-      first > speculative::kDraftVocabExtraRows ||
-      ids.size() > speculative::kDraftVocabExtraRows - first) {
+      first > model_->draft_table_rows() ||
+      ids.size() > model_->draft_table_rows() - first) {
     AssignError(error_msg, "invalid draft table append");
     return false;
   }
@@ -1797,24 +1797,59 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
 bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
                               std::string* error_msg) const {
   if (session.owner_ != this || session.mtp_.draft_ids == nullptr ||
-      first > speculative::kDraftVocabExtraRows) {
+      first > model_->draft_table_rows()) {
     AssignError(error_msg, "invalid draft table clear");
     return false;
   }
   // Stale rows stay; an ID of -1 masks the slot.
-  return first == speculative::kDraftVocabExtraRows ||
-         Check(hipMemsetAsync(session.mtp_.draft_ids + first, 0xFF,
-                              (speculative::kDraftVocabExtraRows - first) *
+  session.mtp_.draft_table_rows = model_->draft_table_rows();
+  return Check(hipMemsetAsync(session.mtp_.draft_ids + first, 0xFF,
+                              (model_->draft_table_capacity() - first) *
                                   sizeof(std::int32_t),
                               stream_),
                "draft table clear", error_msg);
 }
 
+bool Executor::ExtendDraftTable(Session& session,
+                                std::string* error_msg) const {
+  const auto& extension = model_->draft_extension();
+  if (session.owner_ != this || session.mtp_.draft_rows == nullptr) {
+    AssignError(error_msg, "invalid draft table extension");
+    return false;
+  }
+  if (extension.count == 0 ||
+      session.mtp_.draft_table_rows == model_->draft_table_capacity())
+    return true;
+  // The rows stay shared (DraftTableLogits); the IDs remap the argmax.
+  if (!Check(
+          hipMemcpyAsync(session.mtp_.draft_ids + model_->draft_table_rows(),
+                         extension.ids, extension.count * sizeof(std::int32_t),
+                         hipMemcpyDeviceToDevice, stream_),
+          "draft table extension ids", error_msg))
+    return false;
+  session.mtp_.draft_table_rows = model_->draft_table_capacity();
+  return true;
+}
+
 DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
   DeviceTensor table = model_->draft_source();
   table.data = session.mtp_.draft_rows;
-  table.rows = speculative::kDraftVocabExtraRows;
+  table.rows = model_->draft_table_rows();
   return table;
+}
+
+bool Executor::DraftTableLogits(const Session& session, const float* x,
+                                float* logits, std::string* error_msg) const {
+  if (!Dense(DraftTable(session), x, logits, 1, error_msg))
+    return false;
+  MaskDraftLogits(logits, session.mtp_.draft_ids, model_->draft_table_rows(),
+                  stream_);
+  if (session.mtp_.draft_table_rows == model_->draft_table_rows())
+    return true;
+  DeviceTensor extension = model_->draft_source();
+  extension.data = model_->draft_extension().rows;
+  extension.rows = model_->draft_extension().count;
+  return Dense(extension, x, logits + model_->draft_table_rows(), 1, error_msg);
 }
 
 bool Executor::DraftLogits(const Session& session, const float* x,
@@ -1841,11 +1876,7 @@ bool Executor::DraftLogits(const Session& session, const float* x,
   } else if (!Dense(prefix, x, logits, 1, error_msg)) {
     return false;
   }
-  if (!Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
-    return false;
-  MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
-                  speculative::kDraftVocabExtraRows, stream_);
-  return true;
+  return DraftTableLogits(session, x, logits + prefix.rows, error_msg);
 }
 
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
@@ -2114,13 +2145,11 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.mtp = attention();
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
-      layout.mtp_draft_rows =
-          state.Fixed(std::size_t{speculative::kDraftVocabExtraRows} *
-                          model_->output_row_bytes() +
-                      4096);
-      layout.mtp_draft_ids =
-          state.Fixed(std::size_t{speculative::kDraftVocabExtraRows} *
-                      sizeof(std::int32_t));
+      layout.mtp_draft_rows = state.Fixed(
+          std::size_t{model_->draft_table_rows()} * model_->output_row_bytes() +
+          4096);
+      layout.mtp_draft_ids = state.Fixed(
+          std::size_t{model_->draft_table_capacity()} * sizeof(std::int32_t));
     }
   }
   return layout;
@@ -4232,7 +4261,7 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
                               std::string* error_msg) const {
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr
-                                 ? prefix + speculative::kDraftVocabExtraRows
+                                 ? prefix + draft->mtp_.draft_table_rows
                                  : model_->output().rows;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
       !(draft != nullptr
@@ -4247,14 +4276,14 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
                      rows, stream_);
     if (draft != nullptr)
       RemapDraftIds(s_.mtp_ids, count, prefix, draft->mtp_.draft_ids,
-                    speculative::kDraftVocabExtraRows, stream_);
+                    draft->mtp_.draft_table_rows, stream_);
   }
   if (token) {
     Argmax(s_.logits, s_.mtp_argmax, s_.mtp_token, 1, rows, stream_);
     ArgmaxConfidence(s_.logits, s_.mtp_token, rows, stream_);
     if (draft != nullptr)
       RemapDraftIds(reinterpret_cast<std::uint32_t*>(s_.mtp_token), 1, prefix,
-                    draft->mtp_.draft_ids, speculative::kDraftVocabExtraRows,
+                    draft->mtp_.draft_ids, draft->mtp_.draft_table_rows,
                     stream_);
     if (!Check(hipMemcpyAsync(mtp_token_host_, s_.mtp_token,
                               2 * sizeof(std::int32_t), hipMemcpyDeviceToHost,
@@ -6404,9 +6433,12 @@ bool Executor::MtpForward(Session& session,
   const bool graph = output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
                      pos + 1 >= session.VisionLayout().PrefixLength();
-  // Captured graphs bake in the head; key on the one this draft reads.
+  // Captured graphs bake in the head; key on the one this draft reads and on
+  // the draft table's width.
   const bool subset = UseDraftSubset(session, output.draft_subset) &&
                       (output.token != nullptr || output.candidates != nullptr);
+  const bool extended =
+      subset && session.mtp_.draft_table_rows != model_->draft_table_rows();
   const std::uint64_t key =
       static_cast<std::uint64_t>(n) |
       (static_cast<std::uint64_t>(hidden_row < 0) << 32) |
@@ -6414,7 +6446,7 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.token != nullptr} << 41) |
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
-      (std::uint64_t{subset} << 46);
+      (std::uint64_t{subset} << 46) | (std::uint64_t{extended} << 47);
   const auto body = [&] {
     return MtpBody(session, n, pos, output.token != nullptr,
                    output.candidates != nullptr, error_msg,
