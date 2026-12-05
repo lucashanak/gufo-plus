@@ -7,11 +7,11 @@
 #include <string>
 #include <vector>
 
-#include "src/cli/serve/text_generation_backend.hpp"
-#include "src/cli/speculative_settings.hpp"
+#include "src/serving/text/speculative_settings.hpp"
+#include "src/serving/text/text_generation_backend.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
-#include "src/cli/serve/inference_backend.hpp"
+#include "src/serving/text/inference_backend.hpp"
 #endif
 
 namespace gufo::cli {
@@ -27,11 +27,12 @@ bool PrepareFor(const Options& command, const ext::TextProvider& provider,
                 ext::TextRunnerOptions* options, std::string* error) {
   try {
     options->provider_options = command.provider_options;
-    options->speculative = SpeculativeConfigFor(
+    options->speculative = server::SpeculativeConfigFor(
         command.speculative_backend, command.mtp_model_path,
         command.dflash_model_path, command.dspark_model_path);
-    ApplySpeculativeSettings(
-        ResolveSpeculativeSettings(provider, command.speculative_backend, {}),
+    server::ApplySpeculativeSettings(
+        server::ResolveSpeculativeSettings(provider,
+                                           command.speculative_backend, {}),
         &options->speculative);
     return true;
   } catch (const std::invalid_argument& exception) {

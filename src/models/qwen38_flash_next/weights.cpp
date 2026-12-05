@@ -28,9 +28,9 @@ struct Format {
       break;
   }
   const auto block =
-      static_cast<std::uint32_t>(gufo::quant::QuantizedBlockElements(type));
+      static_cast<std::uint32_t>(gufo::core::QuantizedBlockElements(type));
   return {block, static_cast<std::uint32_t>(
-                     gufo::quant::QuantizedRowBytes(type, block))};
+                     gufo::core::QuantizedRowBytes(type, block))};
 }
 
 struct Binder {

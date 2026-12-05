@@ -30,7 +30,7 @@
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
 #include "src/models/qwen36_35b_a3b/engine.hpp"
-#include "src/testing/compare/logit_comparator.hpp"
+#include "src/tooling/logit_compare/logit_comparator.hpp"
 
 namespace gufo::models::qwen36_35b_a3b {
 namespace {

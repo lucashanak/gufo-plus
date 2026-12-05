@@ -19,10 +19,10 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/core/hip/hip_utils.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/kv8.hpp"
 #include "src/families/qwen/kernels/ops/attention.hpp"
+#include "src/runtime/hip/hip_utils.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 
 namespace {

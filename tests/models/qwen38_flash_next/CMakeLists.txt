@@ -29,6 +29,7 @@ add_qwen38_flash_next_test(config gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(continuation_layout gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(ngram gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(mtp_sampling gufo_core "cpu")
+add_qwen38_flash_next_test(dflash2_policy gufo_core "cpu")
 add_qwen38_flash_next_test(rope_scaling gufo_qwen38_flash_next "cpu")
 # The HF-oracle/off-bit-identity checks link the scalar model oracle, so
 # (like ngram) this stays out of cmake/Checks.cmake's hosted check-pr set.
@@ -51,7 +52,7 @@ if (ENGINE_ENABLE_HIP)
   foreach(name IN ITEMS mtp_ops blaslt_ops hc_mix_ops hc_mean_ops hc_route_ops
       gdn_ops attention_ops moe_epilogue_ops moe_ids_ops projection_ops
       routed_wmma_ops select_ops snapshot_copy batch_graph head_ops
-      verification_sampling wide_verification)
+      verification_sampling wide_verification dflash2_ops)
     add_qwen38_flash_next_test(${name} qwen38_flash_next_test_hip "hip;gpu;gfx1151")
   endforeach()
   # Reuse the synthetic model fixture, with short prompts around a reduced
@@ -59,6 +60,10 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME qwen38_flash_next.decode_graph
     COMMAND qwen38_flash_next_wide_verification_test --decode-graph-only)
   set_tests_properties(qwen38_flash_next.decode_graph PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151")
+  add_test(NAME qwen38_flash_next.invalid_expert_routing
+    COMMAND qwen38_flash_next_wide_verification_test --invalid-router-only)
+  set_tests_properties(qwen38_flash_next.invalid_expert_routing PROPERTIES
     LABELS "qwen38_flash_next;hip;gpu;gfx1151")
   # The rope phase and RMS checks compare against the scalar CPU oracle.
   target_link_libraries(qwen38_flash_next_attention_ops_test PRIVATE
@@ -95,6 +100,15 @@ if (ENGINE_ENABLE_HIP)
     state_churn_test.cpp)
   target_link_libraries(qwen38_flash_next_state_churn_test PRIVATE
     qwen38_flash_next_test_hip)
+  # A DFlash2 snapshot beside a peer's decode graph capture on the shared
+  # execution stream. QWEN38_FLASH_NEXT_DFLASH_MODEL names the drafter.
+  add_test(NAME qwen38_flash_next.dflash2_peer_graph_capture
+    COMMAND qwen38_flash_next_continuation_adapter_test --peer-capture-only)
+  set_tests_properties(qwen38_flash_next.dflash2_peer_graph_capture PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151;external-model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    TIMEOUT 600)
   # Layered prefill (SetPrefillYield) against lone runs, in AR and MTP modes.
   # Built with qwen38_flash_next_model_tests; needs the same model variables
   # and is skipped without them.

@@ -17,9 +17,9 @@
 #include <string>
 #include <vector>
 
-#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace {
 

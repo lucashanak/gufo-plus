@@ -17,8 +17,8 @@
 #include <thread>
 #include <vector>
 
-#include "src/core/platform/fs.hpp"
 #include "src/models/qwen38_flash_next/ngram_remainder.hpp"
+#include "src/platform/os/fs.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace q = gufo::models::qwen38_flash_next;
@@ -473,7 +473,7 @@ void TestBlockFormatRows(gufo::core::GgmlType type) {
   constexpr std::uint32_t dim = 160;
   constexpr std::uint32_t rows = 129;
   constexpr std::uint64_t offset = 4096 + 90;
-  const std::size_t row_bytes = gufo::quant::QuantizedRowBytes(type, dim);
+  const std::size_t row_bytes = gufo::core::QuantizedRowBytes(type, dim);
   const std::size_t block_bytes = row_bytes / (dim / 32);
   std::vector<std::uint8_t> bytes(rows * row_bytes);
   std::uint32_t state = 0x1234567U + static_cast<std::uint32_t>(type);

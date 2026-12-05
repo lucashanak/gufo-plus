@@ -149,7 +149,8 @@ LLAMA_TIMINGS = {
 class FakeResponse:
     status = 200
 
-    def __init__(self, usage=None, timings=None, content=("one", " two")):
+    def __init__(self, usage=None, timings=None, content=("one", " two"),
+                 finish_reason=None):
         usage = GUFO_USAGE if usage is None else usage
         chunks = [
             {
@@ -174,6 +175,9 @@ class FakeResponse:
                     ]
                 }
             )
+        if finish_reason is not None:
+            chunks.append({"choices": [{"index": 0, "delta": {},
+                                        "finish_reason": finish_reason}]})
         final = {"choices": [], "usage": usage}
         if timings is not None:
             final["timings"] = timings
@@ -456,6 +460,22 @@ def neutral_benchmark(request, timeout):
 
 request_with(neutral_benchmark)
 
+# The terminal choice precedes the usage-only chunk. Retain the actual
+# reason rather than inferring EOS from [DONE] or a token count below the limit.
+for profile, usage in (("gufo", GUFO_USAGE), ("openai", OPENAI_USAGE)):
+    for reason in ("stop", "length", "tool_calls"):
+        observed = request_with(
+            lambda request, timeout: FakeResponse(
+                usage=usage, finish_reason=reason),
+            endpoint_profile=profile,
+        )
+        check(observed.finish_reason == reason,
+              "terminal finish reason survives the empty-choices usage chunk")
+        check(observed.public()["finish_reason"] == reason,
+              "public per-request samples retain the finish reason")
+check(request_with(fake_urlopen).finish_reason is None,
+      "a stream without a finish reason remains unknown")
+
 
 def overridden_benchmark(request, timeout):
     body = json.loads(request.data)
@@ -467,6 +487,53 @@ def overridden_benchmark(request, timeout):
 
 request_with(overridden_benchmark,
              extra_body={"temperature": .7, "presence_penalty": .5, "top_k": 7})
+
+
+# Raw text completions: /v1/completions with the prompt as is, streamed text
+# chunks, and Gufo usage without the chat endpoint's `gufo` block.
+class FakeTextResponse(FakeResponse):
+    def __init__(self, usage, finish_reason=None):
+        super().__init__(usage=usage, content=())
+        chunks = [{"choices": [{"index": 0, "text": part, "finish_reason": None}]}
+                  for part in ("one", " two")]
+        if finish_reason is not None:
+            chunks.append({"choices": [{"index": 0, "text": "",
+                                        "finish_reason": finish_reason}]})
+        chunks.append({"choices": [], "usage": usage})
+        self.lines = []
+        for chunk in chunks:
+            self.lines.extend([f"data: {json.dumps(chunk)}\n".encode(), b"\n"])
+        self.lines.extend([b"data: [DONE]\n", b"\n"])
+
+
+def fake_urlopen_raw(request, timeout):
+    del timeout
+    body = json.loads(request.data)
+    check(request.full_url.endswith("/v1/completions"),
+          "raw requests use the text completion endpoint")
+    check(body["prompt"] == "p" and "messages" not in body,
+          "raw requests send the prompt without chat messages")
+    return FakeTextResponse({**OPENAI_USAGE, "prompt_tokens_details": {"cached_tokens": 2}})
+
+
+raw = request_with(fake_urlopen_raw, raw=True)
+for reason in ("stop", "length"):
+    observed = request_with(
+        lambda request, timeout: FakeTextResponse(
+            OPENAI_USAGE, finish_reason=reason),
+        raw=True,
+    )
+    check(observed.finish_reason == reason,
+          "raw text completions retain the terminal finish reason")
+check(raw.completion_tokens == 2 and raw.cached_prompt_tokens == 2
+      and raw.prefill_tokens == 10,
+      "raw usage without a gufo block takes prefill from the token counts")
+try:
+    request_with(fake_urlopen, raw=True, messages=[{"role": "user", "content": "p"}])
+except ValueError:
+    pass
+else:
+    raise AssertionError("raw requests reject chat messages")
 
 
 
@@ -1102,6 +1169,29 @@ with tempfile.TemporaryDirectory() as directory:
           "loading without a speculative block runs autoregressively")
     for table_id in ("single-ar", "multi-ar", "loading", "memory"):
         layout_for(config, config.table(table_id))
+
+# raw-copy: the prefix is stored by a raw one-token completion, then the
+# measured raw request continues it with the passage and the copy cue.
+with tempfile.TemporaryDirectory() as directory:
+    config = load_config(ROOT, "qwen3.8-flash-next")
+    config.artifacts_override = Path(directory)
+    session = Session(
+        config, "gufo", gufo_binary=Path("gufo"), reference_binary="llama-server",
+        source={"revision": "a" * 40, "dirty": False}, fingerprint={},
+        log_dir=Path(directory), document="", todo_only=False, fresh=True,
+    )
+    session.request = MagicMock(return_value=MagicMock(
+        prefill_tokens=2048, cached_prompt_tokens=4096, completion_tokens=128))
+    session.chat_text = MagicMock()
+    _measure_depth(session, "http://unused", MagicMock(overhead=12, ratio=1.3), depth=4096,
+                   prompt_tokens=2048, output_tokens=128, fraction=0.005,
+                   seed=1, repetition=0, task="raw-copy")
+    warm, measured = session.request.call_args_list
+    check(warm.kwargs["raw"] and warm.args[2] == 1 and measured.kwargs["raw"]
+          and measured.args[1].startswith(warm.args[1])
+          and measured.args[1].endswith("repeated word for word:\n\n")
+          and "messages" not in measured.kwargs and not session.chat_text.called,
+          "raw-copy stores the prefix raw and continues it with the copy cue")
 
 # Single-user d0 and concurrency C1 must send the same pp2048 prompt.
 with tempfile.TemporaryDirectory() as directory:

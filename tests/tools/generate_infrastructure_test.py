@@ -36,7 +36,9 @@ class GenerateInfrastructureTest(unittest.TestCase):
             "qwen36_35b_a3b",
             "qwen38_flash_next",
             "qwen3_asr",
+            "qwen3_reranker",
             "qwen3_tts",
+            "qwen4_35b_a3b",
             "qwen_image_21",
         ]
         self.assertEqual(names, sorted(expected))

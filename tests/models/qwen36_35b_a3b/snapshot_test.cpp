@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-#include "src/core/sampling.hpp"
 #include "src/models/qwen36_35b_a3b/engine.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 
 namespace q36 = gufo::models::qwen36_35b_a3b;
 namespace sampling = gufo::sampling;

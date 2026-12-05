@@ -286,7 +286,7 @@ struct Uploader {
         return d;
       if (t->empty() || t->type != first.type || t->cols != first.cols ||
           t->experts != 1 ||
-          t->cols % gufo::quant::QuantizedBlockElements(t->type) != 0) {
+          t->cols % gufo::core::QuantizedBlockElements(t->type) != 0) {
         Fail("K-quant projection parts must share one type and shape");
         return d;
       }

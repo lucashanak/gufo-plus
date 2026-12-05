@@ -7,9 +7,9 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/families/qwen/kernels/kv8.hpp"
 #include "src/families/qwen/kernels/ops/attention.hpp"
+#include "src/runtime/hip/detail/dispatch_telemetry.hpp"
 
 namespace gufo::hip {
 

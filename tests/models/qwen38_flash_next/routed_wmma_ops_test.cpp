@@ -15,9 +15,9 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace q = gufo::models::qwen38_flash_next::rocm;
 namespace {
@@ -380,9 +380,9 @@ void SetBlockScale(gufo::core::GgmlType type, std::uint8_t* blk, float scale,
 /// model-like scales, and the CPU dequantization as the values.
 Experts MakeAny(gufo::core::GgmlType type, std::size_t e, std::size_t m,
                 std::size_t k, std::uint32_t seed) {
-  const std::size_t block = gufo::quant::QuantizedBlockElements(type);
-  const std::size_t bytes = gufo::quant::QuantizedRowBytes(type, block);
-  const std::size_t row_bytes = gufo::quant::QuantizedRowBytes(type, k);
+  const std::size_t block = gufo::core::QuantizedBlockElements(type);
+  const std::size_t bytes = gufo::core::QuantizedRowBytes(type, block);
+  const std::size_t row_bytes = gufo::core::QuantizedRowBytes(type, k);
   Experts w;
   w.packed.resize(e * m * (k / block) * bytes);
   w.values.resize(e * m * k);
@@ -1272,8 +1272,8 @@ std::vector<std::uint8_t> MakePacked(q::WeightType type, std::size_t e,
                                      std::size_t m, std::size_t k,
                                      std::uint32_t seed) {
   const auto format = static_cast<gufo::core::GgmlType>(type);
-  const std::size_t block = gufo::quant::QuantizedBlockElements(format);
-  const std::size_t bytes = gufo::quant::QuantizedRowBytes(format, block);
+  const std::size_t block = gufo::core::QuantizedBlockElements(format);
+  const std::size_t bytes = gufo::core::QuantizedRowBytes(format, block);
   const bool k_quant = block == 256;
   std::vector<std::uint8_t> packed(e * m * (k / block) * bytes);
   for (auto& b : packed)

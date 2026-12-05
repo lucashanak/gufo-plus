@@ -10,10 +10,10 @@
 #include <utility>
 #include <vector>
 
-#include "src/cli/serve/inference_backend.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/models/qwen36_35b_a3b/engine.hpp"
 #include "src/models/qwen36_35b_a3b/runner.hpp"
+#include "src/serving/text/inference_backend.hpp"
 #include "tests/models/qwen27b/sampling_cases.hpp"
 
 namespace q36 = gufo::models::qwen36_35b_a3b;

@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "src/core/hip/detail/dispatch_telemetry.hpp"
+#include "src/runtime/hip/detail/dispatch_telemetry.hpp"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/attention_decode_split_k.hpp"
 #include "src/families/qwen/kernels/attention_decode_verify_wave64.hpp"

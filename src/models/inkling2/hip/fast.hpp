@@ -175,6 +175,7 @@ void RowsLinearSample(hipStream_t s, const LinearSampleArgs& a);
 /// block per query row.
 struct MixJob {
   const float* st[8];
+  const void* sh[8] = {};  // optional F16 copies of the states, read instead
   int n;
   const float* query;  // [nq][2304]
   float* out;          // [nq][2304]
@@ -301,6 +302,11 @@ void KvAttnDecode(hipStream_t s, const KvPrepArgs& kv, const AttnArgs& a,
 /// (a verification step) on a global visit: one block reads each K/V tile for
 /// all rows; every row's result is AttnDecode's.
 void AttnDecodeRows(hipStream_t s, const AttnArgs& a, int nb);
+/// AttnDecode of nb rows of several sessions' verification on a global visit
+/// (each session's rows at consecutive positions; rowj[r] is row r's index
+/// within its session's rows, on the device): each session's rows read its
+/// K/V tiles once; every row's result is AttnDecode's.
+void AttnDecodeSegs(hipStream_t s, const AttnArgs& a, int nb, const int* rowj);
 
 /// Counting sort of pair -> expert (P <= 4096): offsets [E+1], sorted pair ids.
 void RouteBuild(hipStream_t s, const int* ids, int p, int e, int* off,
@@ -315,7 +321,16 @@ struct GemmItems {  // work-item list for a dense GEMM over T tokens (built on
   const int* item_start;
   const int* item_n;
   int max_items;
-  int tile = 64;  // tokens per item: 64 or 128
+  int tile = 64;  // tokens per item: 64, 128 or 256
+};
+/// One product of GemmDenseMulti: out [T][m] = W [m][2304] (Q8_0) x ah
+/// [T][2304] (F16).
+constexpr int kMaxDenseJobs = 5;
+struct DenseJob {
+  const void* w;
+  int m;
+  const void* ah;
+  float* out;
 };
 struct MoeWs {  // device scratch of the expert grouping
   int *cnt, *goff, *fill, *nitems, *item_e, *item_start, *item_n, *postok,
@@ -323,6 +338,13 @@ struct MoeWs {  // device scratch of the expert grouping
   float* posw;
 };
 void CvtF16(hipStream_t s, const float* x, void* h, size_t n);
+/// h[r * ldh + c] = F16(x[r * cols + c]) (cols, ldh multiples of 4).
+void CvtF16Rows(hipStream_t s, const float* x, int rows, int cols, void* h,
+                int ldh);
+/// Work items of a dense GEMM over m rows (`tile`-row items of expert 0, 64
+/// or 128) written on the device into `it` (1 + 3 * slots ints, slots >=
+/// ceil(m / tile)).
+GemmItems DenseItemsOf(hipStream_t s, int m, int tile, int* it, int slots);
 /// Sets `*non_exact = 1` if any of the `n` F32 values has non-zero low 16 bits.
 void CheckBf16Exact(hipStream_t s, const float* x, size_t n,
                     unsigned* non_exact);
@@ -339,6 +361,16 @@ void PadRowsToF32(hipStream_t s, const void* src, int type, int rows,
 /// [T][k].
 void GemmDense(hipStream_t s, const void* w, int m, int k, const void* ah,
                float* out, const GemmItems& it);
+/// The Q8_0 K 2304 GemmDense of every job in one launch (256-token items only;
+/// each output is computed exactly as GemmDense computes it).
+void GemmDenseMulti(hipStream_t s, const DenseJob* jobs, int n,
+                    const GemmItems& it);
+/// GemmDense for ggml `type` 8 (Q8_0), 12 (Q4_K) or 14 (Q6_K) weights; the
+/// K-quants take K 2304 or 9216 and 64-token items (m % 64 == 0) or
+/// 128-token items (m % 128 == 0), their weights dequantised to F16 (the
+/// DFlash2 drafter's prefill injection).
+void GemmDenseK(hipStream_t s, int type, const void* w, int m, int k,
+                const void* ah, float* out, const GemmItems& it);
 /// Groups the p = T*8 (token, slot) pairs by expert into work items of `tile`
 /// tokens.
 void MoeRoute(hipStream_t s, const int* ids, const float* wts, int p, int tile,
@@ -346,8 +378,9 @@ void MoeRoute(hipStream_t s, const int* ids, const float* wts, int p, int tile,
 void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w,
                   const float* escale, const void* ah, void* act16,
                   const MoeWs& ws, int max_items, float beta, float lb, int ff);
-/// Weighted output rows of every (token, slot) pair into `pairs` [ntok * 8][d];
-/// MoeTail sums them per token in slot order (deterministic).
+/// Output rows of every (token, slot) pair into `pairs` as F16 [ntok * 8][d],
+/// without the routing weight; MoeTail weights and sums them per token in slot
+/// order (deterministic).
 void MoeDownPrefill(hipStream_t s, int fmt, int tile, const void* w,
                     const float* escale, const void* act16, float* pairs,
                     const MoeWs& ws, int max_items, int d);
@@ -370,20 +403,24 @@ struct PrefillAttn {
   float* out;   // [n][24][128]
   void* out16;  // when set: F16 [n][24][128] instead of `out`
   float qk_thr, r_thr, eps, tau_floor, tau_alpha;
+  // Queries from row `qfrom` only (the K/V rows are all written): q, r,
+  // sink and gate are read from that row, qn / rn / out / out16 hold rows
+  // [qfrom, n) from their start.
+  int qfrom = 0;
 };
 /// kv_write + Q/R prologue + WMMA flash attention (gate fused when `gate` is
 /// set).
 void AttnPrefill(hipStream_t s, const PrefillAttn& a);
 /// After MoeDownPrefill: cur[t] += post conv (w, scale) of the slot sums of
-/// `pairs`, with the convolution history `state` [c][3], which is then advanced
-/// by the t inputs.
+/// `pairs` weighted by `sw` ([t][8] routing weights), with the convolution
+/// history `state` [c][3], which is then advanced by the t inputs.
 void MoeTail(hipStream_t s, const float* pairs, float* state, const float* w,
-             float* cur, int t, int c, float scale);
+             float* cur, int t, int c, float scale, const float* sw);
 /// Captures the MoE post-convolution history after the first `t` tokens of
-/// `pairs` ([T][8][c]) without modifying `old_state`.
+/// `pairs` ([T][8][c], weighted by `sw`) without modifying `old_state`.
 void MoeTailStateCapture(hipStream_t s, const float* pairs,
-                         const float* old_state, float* dst_state, int t,
-                         int c);
+                         const float* old_state, float* dst_state, int t, int c,
+                         const float* sw);
 /// cur[t] += post conv of x with the history `state`, which is then advanced
 /// (hip::Conv + ConvStateUpdate + Add in one pass).
 void ConvAdd(hipStream_t s, const float* x, float* state, const float* w,
@@ -416,6 +453,9 @@ struct CtlPJob {
   const void* forget4 = nullptr;
   float* nout = nullptr;
   void* nout16 = nullptr;
+  // x and msg hold F16 rows (ldx / ldm in elements); with `nw` and `half`
+  // only.
+  int in16 = 0;
 };
 struct CtlPJobs {
   CtlPJob j[3];
@@ -434,5 +474,10 @@ void TopkPrefill(hipStream_t s, const float* logits, const float* bias,
 /// F32).
 void SkinnyPrefill(hipStream_t s, const float* x, int ldx, const float* w,
                    int rows, float* out, int ldo, int t);
+/// out[t][r] = W[r] . h[t] from the F16 rows h [t][2304] (r < rows <= 128;
+/// W [>= 128 or 64 rows][2304] BF16-valued: BF16 when `half`, else F32; rows
+/// past `rows` are read, not written). Not bit-identical to the F32 kernels.
+void Skinny16Prefill(hipStream_t s, const void* h16, const void* w, int half,
+                     int rows, float* out, int ldo, int t);
 
 }  // namespace gufo::models::inkling2::fast

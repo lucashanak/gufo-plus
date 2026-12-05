@@ -141,11 +141,11 @@ std::unique_ptr<NgramTable> NgramTable::Open(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
     std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
   // Any block format decodes through gufo::quant::DequantizeRow.
-  const std::size_t quant_block = gufo::quant::QuantizedBlockElements(type);
+  const std::size_t quant_block = gufo::core::QuantizedBlockElements(type);
   const bool blocked = quant_block != 0;
   const std::size_t block = blocked ? quant_block : 1;
   const std::size_t block_bytes =
-      blocked ? gufo::quant::QuantizedRowBytes(type, quant_block) : 2;
+      blocked ? gufo::core::QuantizedRowBytes(type, quant_block) : 2;
   if ((!blocked && type != core::GgmlType::kBF16) || row_dim == 0 ||
       row_dim % block != 0) {
     if (error_msg != nullptr) {

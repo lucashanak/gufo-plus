@@ -3,8 +3,8 @@
 Session state that grows with the context (K/V rows and the like) keeps one
 device address for its full size but takes physical memory only for the rows
 it writes. This page explains how that works and the rules for code that uses
-it. The package is `src/mem` (HIP-free) with its HIP backend in
-`src/core/hip/state_*`; extensions reach both through
+it. The package is `src/runtime/mem` (HIP-free) with its HIP backend in
+`src/runtime/hip/state_*`; extensions reach both through
 `gufo/ext/experimental/state_memory.hpp`.
 
 ## Regions
@@ -112,7 +112,7 @@ ledger as `state_reserved_mib`, `state_mapped_mib`, `state_pooled_mib` and
 ## RAM cache on state pages
 
 The RAM cache keeps its payloads in pool pages, not in pinned host memory
-(`mem::LendableRange`, `src/core/hip/state_lendable_range.cpp`). Each page is
+(`mem::LendableRange`, `src/runtime/hip/state_lendable_range.cpp`). Each page is
 mapped for the GPU, exported as a dma-buf and mapped for the CPU at the same
 address, so one pointer serves memcpy, kernels and copies. As of November 2026
 on gfx1151, the CPU reads these pages at 28 GB/s and writes at 26 GB/s (as
@@ -171,7 +171,7 @@ the same host on main kept 14 GB free. Install's
 
 Rows that grow with the context are append-only: once written, a row never
 changes. A page full of written rows can therefore serve several users at
-once (`mem::SharedPage`, `src/core/hip/state_shared_page.hpp`):
+once (`mem::SharedPage`, `src/runtime/hip/state_shared_page.hpp`):
 
 - the session that wrote it, which keeps appending to the last page;
 - the RAM cache, which retains the rows for a checkpoint;
@@ -283,9 +283,9 @@ mapping can be mapped and used at once. The measurements are in
 
 So an address that loses a mapping is **dirty** until its translations are
 flushed, and memory mapped at a dirty address needs the **remap barrier**
-(`mem::RemapBarrier::Settle`, `src/mem/remap_barrier.hpp`) before the device
+(`mem::RemapBarrier::Settle`, `src/runtime/mem/remap_barrier.hpp`) before the device
 uses it: wait for the device's work, then flush the translations
-(`mem::FlushTranslations`, `src/core/hip/remap_barrier_device.hpp`: it frees
+(`mem::FlushTranslations`, `src/runtime/hip/remap_barrier_device.hpp`: it frees
 the 4 MiB block it allocated last time and allocates the next). The flush
 needs no idle time before it, so the barrier keeps none; without a flush
 installed (the CPU tests) it keeps the device idle for 400 us instead. Every
@@ -299,11 +299,35 @@ too and leaves nothing the device could use:
   recycled pages it could not clear.
 - `Region::SettleRemaps` runs none of the queued copies and clears. They wait
   for the next barrier that succeeds, since other regions' threads queue
-  some of them. A region that unmaps pages waits for a barrier that is
-  running their copies and clears, then drops what is still queued.
+  some of them. A region that unmaps pages drops the copies and clears into
+  them, also those a running `SettleRemaps` holds: it waits only for those
+  that call launched already.
 - Creating a region, mapping pass scratch and growing the expert stream
   store fail; a cache capture fails without evicting anything. At teardown
-  the expert stream store keeps its address ranges reserved.
+  the expert stream store keeps its address ranges reserved. The store
+  tries the barrier again 100 ms after a failure, twice as long after each
+  further one, up to 10 s, and serves misses without growing until then or
+  until a barrier elsewhere succeeds.
+
+Other failures leave nothing behind either:
+
+- A `Region::Ensure` that fails partway (the session's budget, the page
+  pool, a map, an access change or a clear) gives back every page it mapped
+  that the device may not use yet: one without access, at a dirty address
+  or not cleared. The next call maps it again. `Restore` and `PrepareWrite`
+  give back the pages whose map or access change failed.
+- A copy or clear that fails is given up, and the next `SettleRemaps` of
+  the thread that queued it fails, whichever call ran it: another thread's,
+  or one within a map or a write that needs only the barrier
+  (`PagePool::SettleBarrier`) and reports nothing else.
+- A scratch address whose unmap the driver refuses is not handed out again
+  until a later `SettleRemaps` that runs work, or a write that gives back
+  its scratch addresses, unmaps it. The page it maps returns to the pool
+  only then, even when nothing else holds it; giving free pages back to the
+  host tries that unmap first. Until then the ledger counts that page as
+  neither mapped nor pooled: no region can take it, so it does not lower
+  the outstanding bytes. An address the driver says has nothing
+  mapped any more, after it refused a run partway, is free again.
 
 The model's write or restore then fails its request, and the scheduler drops
 that session's state.
@@ -319,12 +343,22 @@ that session's state.
 - `PrepareWrite` and `Restore` remap many pages in many regions. They leave
   the barrier, and the copies and clears that must follow it, to one
   `Region::SettleRemaps` call per write or restore.
-- The park uses an address again only once it is clean, so a parked page is
-  readable as soon as it is parked.
-- Pass scratch (`ScratchArena::MapTransient`) and a region created where
-  another gave its address range back run the barrier themselves. Releasing
-  the old page does not help: without the barrier, 50 of 50 writes
-  through the address reached the page the driver had already freed.
+- The park uses an address again once it is clean. Out of clean addresses,
+  or at a new chunk of them, it runs the barrier itself before it returns
+  the page: the cache reads a payload on other threads too (a disk write's
+  staging copy, a restore by copy), with no barrier of their own.
+- The driver may hand an address range given back to the next reservation
+  in the process. Every range that pages are mapped into by hand is
+  reserved and given back through `mem::ReserveAddresses` and
+  `mem::FreeAddresses` (`src/runtime/hip/address_space.hpp`), under one stamp
+  for the process that only rises. A region reserved before a barrier ran
+  since runs one itself, and a scratch arena and the expert stream store do
+  before they map their first pages; the lendable range and the park note a
+  remap for what they map there.
+- Pass scratch (`ScratchArena::MapTransient`) runs the barrier itself.
+  Releasing the old page does not help: without the barrier, 50 of 50
+  writes through the address reached the page the driver had already
+  freed.
 - Threads that submit device work on their own (transfer streams, the copy
   engine, the page pool's clears) bracket it with `RemapBarrier::Enter` and
   `Leave`. A barrier waits for open brackets and holds new ones back, for at
@@ -334,7 +368,33 @@ that session's state.
   gave up as `unquiet`, and those that failed on their flush as `unflushed`.
 - The hold starts before the unmaps (`RemapBarrier::Hold`): an unmap waits
   for device work in flight, and a disk write's copies beside a request that
-  replaced one page per buffer stalled that request for 290 ms.
+  replaced one page per buffer stalled that request for 290 ms. Holds belong
+  to their thread and count: the thread's `SettleRemaps` ends them, another
+  thread's barrier does not. A thread that holds itself waits for another
+  thread's barrier, not for its hold. Up to 64 threads hold at once: another
+  thread's first hold waits until one of theirs ends or runs out, so a hold
+  never allocates.
+
+The threads of one process share a device's page pool and its 64 scratch
+addresses (the second mapping a copy reads its source through): the thread
+that runs the model, drafters included, the cache's restore beside decoders
+and its captures. Only the first asks for scratch addresses. Gufo processes
+side by side each have their own pool. A write queues its copies and clears
+only once the device may reach their pages, so another thread's
+`SettleRemaps` may run them at once. While one thread's `SettleRemaps` runs
+copies, another thread's call waits for it only when that call may run work
+the other thread queued, a remap is pending or a scratch address waits to
+be unmapped. A write short of scratch addresses runs the queued copies,
+which frees theirs, and waits for other threads to give theirs back or
+queue them, settling again for those queued: 250 ms in all for the write,
+not counting a wait for another thread's settle in each run's first one.
+A later settle counts: it waits for another thread's only while that time
+lasts and some address is free to take instead, otherwise to the end. Then
+it goes on in shorter runs with the addresses free, and fails only when
+none is, as when the barrier fails. Each scratch address whose unmap the
+driver refused makes copy runs one page shorter, also within the write. A
+map, a park or a cache capture that needs only the barrier runs only the
+barrier, none of the queued work.
 
 As of November 2026, a barrier takes about 0.16 ms on gfx1151 with every
 decoder paused, most of it the flush

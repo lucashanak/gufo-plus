@@ -24,7 +24,7 @@ IMAGE_STEPS = 8
 # The server loads image weights on the first request, not at startup.
 # A second prompt at the same size adds no phase the warm replay lacks.
 IMAGE_REQUESTS = {'short': 'First 512×512 image (loads weights)', 'repeat': 'Warm 512×512 replay'}
-# ASR and TTS also stream over WebSocket; each event is timed from the send it answers.
+# ASR and TTS also stream over WebSocket; milestones are timed from the send they answer.
 WEBSOCKET = {'websocket': 'WebSocket events'}
 TTS_VOICES = {'base': 'narrator', 'custom': 'ryan', 'design': 'voice-design'}
 TTS_INSTRUCTIONS = 'A clear English voice speaking calmly and naturally.'
@@ -61,30 +61,27 @@ def npu_fallbacks(log_path):
 
 
 def websocket_metrics(events, reference):
-    """Milliseconds from `reference` to each ASR delta and completion, or to each TTS
-    sentence start, binary audio frame and done; cumulative, so a per-event cost shows
-    in every later phase."""
-    metrics, deltas, frames, sentence = {}, 0, {}, None
+    """Milliseconds from `reference` to an ASR transcript's first delta and completion, or
+    to each TTS sentence's first audio frame and the session's end. Cumulative, so a
+    per-token or per-frame cost still shows in the last phase; websocket.jsonl keeps
+    every event."""
+    metrics, sentence = {}, None
     for event in events:
         kind = event.get('type')
         if kind == ASR_DELTA:
-            deltas += 1
-            name = f'delta_{deltas}_ms'
+            name = 'first_delta_ms'
         elif kind == ASR_COMPLETED:
             name = 'completed_ms'
         elif kind == 'audio.start':
             sentence = event['event']['sentence_index']
-            name = f'start_{sentence}_ms'
+            continue
         elif kind == 'audio':
-            frames[sentence] = frames.get(sentence, 0) + 1
-            name = f'audio_{sentence}_{frames[sentence]}_ms'
-        elif kind == 'audio.done':
-            name = f'done_{event["event"]["sentence_index"]}_ms'
+            name = f'first_audio_{sentence}_ms'
         elif kind == 'session.done':
             name = 'session_done_ms'
         else:
             continue
-        metrics[name] = (event['time'] - reference) * 1000
+        metrics.setdefault(name, (event['time'] - reference) * 1000)
     return metrics
 
 
@@ -213,6 +210,14 @@ def measure_arm(model_id, binary, assets, output, audio_root):
                     files={'file': ('speech.wav', (audio_root / 'clear-english-voice.wav').read_bytes(), 'audio/wav')})
                 assert payload['text'].strip(), payload
                 work = {'text_sha256': hashlib.sha256(payload['text'].encode()).hexdigest()}
+            elif model['category'] == 'rerank':
+                count = 4 if label != 'second' else 40
+                documents = [f'Passage {i}: the river flows past the garden and the old stone mill.'
+                             for i in range(count)]
+                payload = evidence.json(url + '/rerank', label=label, json={
+                    'model': 'phases', 'query': 'where does the river flow', 'documents': documents})
+                assert len(payload['results']) == count, payload
+                work = {}
             elif model['category'] == 'image':
                 payload = evidence.json(url + '/images/generations', label=label, json={
                     'model': 'phases', 'prompt': 'A small red cottage beside a lake at sunset',
@@ -270,6 +275,9 @@ def measure_arm(model_id, binary, assets, output, audio_root):
             for phase in ('prompt', 'denoise', 'vae'):
                 row['metrics'][phase + '_ms'] = number(generated[phase + '_ms'], phase + '_ms')
             row['work'].update(size=generated['size'], steps=number(generated['steps'], 'steps'))
+        elif category == 'rerank':
+            for key in ('documents', 'prompt_tokens'):
+                row['work'][key] = number(log[key], key)
         else:
             for key in ('prompt_tokens', 'inputs', 'dimensions'):
                 row['work'][key] = number(log[key], key)
@@ -301,7 +309,7 @@ def summarize(arms):
         if not comparable and unsupported is None:
             diverged.append(label)
         for metric in by['head'][0]['requests'][label]['metrics']:
-            # Arms whose work differs may lack a per-event metric.
+            # Arms whose work differs may lack a metric.
             values = {side: [value(arm, lambda arm: arm['requests'][label]['metrics'].get(metric))
                              for arm in by[side]] for side in by}
             phase = {'group': label, 'key': label + '.' + metric, 'label': metric, **values}

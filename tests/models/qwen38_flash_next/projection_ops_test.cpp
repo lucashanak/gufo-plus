@@ -14,11 +14,11 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/quant/ggml_dequant.hpp"
 #include "src/families/qwen/vision/device_input.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace q = gufo::models::qwen38_flash_next::rocm;
 namespace {
@@ -1347,8 +1347,8 @@ void CheckDenseKQuantWidths(GgmlType type, int rows, int cols,
 /// patched in (every other byte random): `blocks` blocks of `type`.
 std::vector<std::uint8_t> MakeBlocks(GgmlType type, std::size_t blocks,
                                      std::uint32_t seed) {
-  const std::size_t elements = gufo::quant::QuantizedBlockElements(type);
-  const std::size_t bytes = gufo::quant::QuantizedRowBytes(type, elements);
+  const std::size_t elements = gufo::core::QuantizedBlockElements(type);
+  const std::size_t bytes = gufo::core::QuantizedRowBytes(type, elements);
   std::vector<std::uint8_t> packed(blocks * bytes);
   for (auto& b : packed)
     b = static_cast<std::uint8_t>(NextRandom(&seed) >> 24);
@@ -1395,9 +1395,9 @@ std::vector<std::uint8_t> MakeBlocks(GgmlType type, std::size_t blocks,
 /// bit for bit the row projected alone.
 bool CheckDenseFormat(GgmlType type, int rows, int cols, std::uint32_t seed) {
   constexpr int kTokens = 64;
-  const std::size_t block = gufo::quant::QuantizedBlockElements(type);
+  const std::size_t block = gufo::core::QuantizedBlockElements(type);
   const std::size_t row_bytes =
-      gufo::quant::QuantizedRowBytes(type, static_cast<std::size_t>(cols));
+      gufo::core::QuantizedRowBytes(type, static_cast<std::size_t>(cols));
   const auto packed =
       MakeBlocks(type, std::size_t(rows) * (cols / block), seed);
   std::vector<float> w(static_cast<std::size_t>(rows) * cols);
@@ -1518,8 +1518,8 @@ bool CheckDenseFormat(GgmlType type, int rows, int cols, std::uint32_t seed) {
 /// stream copy, and writes nothing else.
 void CheckEmbeddingRows(GgmlType type) {
   constexpr int kRows = 37, kCols = 2560, kTokens = 9, kStreams = 4;
-  const std::size_t block = gufo::quant::QuantizedBlockElements(type);
-  const std::size_t row_bytes = gufo::quant::QuantizedRowBytes(type, kCols);
+  const std::size_t block = gufo::core::QuantizedBlockElements(type);
+  const std::size_t row_bytes = gufo::core::QuantizedRowBytes(type, kCols);
   const auto table = MakeBlocks(type, std::size_t(kRows) * (kCols / block),
                                 0xE3B0000U + static_cast<std::uint32_t>(type));
   const std::vector<std::int32_t> tokens = {0, 36, 5, 5, 17, 1, 35, 22, 0};
