@@ -140,3 +140,22 @@ if(TARGET qwen4_35b_a3b_probe_test)
   set_tests_properties(qwen4_35b_a3b.probe PROPERTIES
     LABELS "cpu;qwen4_35b_a3b")
 endif()
+
+# Fork: the top-level --no-offload-new-driver keeps the fork's older models
+# byte-identical to their ROCm 7.2 output. Qwen4 has no such baseline; its
+# reference is upstream's build with the new offload driver, which measured
+# 921 vs 584 tok/s long prefill and different greedy output. Build its kernels
+# as upstream does.
+if (ENGINE_ENABLE_HIP AND NOT WIN32)
+  foreach(_q4n_target gufo_qwen4_35b_a3b_mmq gufo_qwen4_35b_a3b_hip)
+    if (TARGET ${_q4n_target})
+      get_target_property(_q4n_opts ${_q4n_target} COMPILE_OPTIONS)
+      if (_q4n_opts)
+        list(REMOVE_ITEM _q4n_opts
+          "$<$<COMPILE_LANGUAGE:HIP>:--no-offload-new-driver>")
+        set_property(TARGET ${_q4n_target} PROPERTY COMPILE_OPTIONS
+          "${_q4n_opts}")
+      endif()
+    endif()
+  endforeach()
+endif()
