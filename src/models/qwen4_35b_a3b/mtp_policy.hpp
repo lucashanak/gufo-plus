@@ -22,6 +22,12 @@ inline constexpr float kMtpSampledGateProbability = 0.95F;
 /// request in the pass): its drafts and verification rows are cheap enough
 /// that proposals down to this probability still pay for themselves.
 inline constexpr float kMtpAloneGateProbability = 0.75F;
+/// A request decoding alone does not verify the final proposal of a chain
+/// (the one below its gate) when the head's probability for it is below this
+/// and an earlier proposal remains: on Qwen4-35B-A3B such a row is accepted
+/// too rarely to pay for its verification row and proposal (gate sweep at
+/// C1: English +1.4%, code +1.6%, Czech +2.5% tokens/s; same greedy text).
+inline constexpr float kMtpAloneDropProbability = 0.3F;
 /// In a jointly planned greedy batch a final proposal below this
 /// probability is not verified: its row costs a C8 cycle more than the
 /// expected accepted token returns.

@@ -1198,6 +1198,8 @@ struct Session::PendingDecode {
   bool gated{false};
   /// The greedy gate: kMtpAloneGateProbability for a request decoding alone.
   float gate{kMtpGateProbability};
+  /// Greedy and decoding alone (the gate is kMtpAloneGateProbability).
+  bool alone{false};
   float draft_confidence{1.0F};
   std::optional<sampling::SamplerState> draft_sampler;
   std::uint64_t draft_rng{0};
@@ -1741,9 +1743,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->draft = draft_token_;
   pending->width = width;
   pending->gated = true;
-  pending->gate = !sampled && !batch_drafts && occupancy <= 1
-                      ? kMtpAloneGateProbability
-                      : kMtpGateProbability;
+  pending->alone = !sampled && !batch_drafts && occupancy <= 1;
+  pending->gate =
+      pending->alone ? kMtpAloneGateProbability : kMtpGateProbability;
   pending->base = base;
   pending->speculative = true;
   pending->sampled = sampled;
@@ -1848,6 +1850,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
         break;
       }
       if (GateStops(*pending)) {
+        if (pending->alone && pending->chain.size() > 2 &&
+            pending->draft_confidence < kMtpAloneDropProbability)
+          pending->chain.pop_back();
         pending->width = pending->chain.size();
         break;
       }
