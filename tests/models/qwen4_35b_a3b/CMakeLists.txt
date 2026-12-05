@@ -16,6 +16,7 @@ add_qwen4_35b_a3b_test(runner_options gufo_qwen4_35b_a3b "cpu")
 add_qwen4_35b_a3b_test(continuation_layout gufo_qwen4_35b_a3b "cpu")
 add_qwen4_35b_a3b_test(ngram gufo_qwen4_35b_a3b "cpu")
 add_qwen4_35b_a3b_test(mtp_sampling gufo_core "cpu")
+add_qwen4_35b_a3b_test(lookup_sources gufo_core "cpu")
 add_qwen4_35b_a3b_test(rope_scaling gufo_qwen4_35b_a3b "cpu")
 
 add_executable(qwen4_35b_a3b_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
