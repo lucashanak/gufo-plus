@@ -29,6 +29,8 @@ constexpr std::size_t kWorkers = 128;
 constexpr std::size_t kReadBatch = 8;
 constexpr std::size_t kBatchJobs = 1024;
 constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
+// Prefetched rows waiting for a reader; a decode cycle queues a few hundred.
+constexpr std::size_t kMaxPrefetch = 8192;
 // An idle SSD leaves its active power state: on a WD SN7100 a 4 KiB direct
 // read took 0.15 ms up to 24 ms after the previous one and 0.95 ms from
 // 33 ms on. A decode step is longer than that, so every token's gather paid
@@ -241,7 +243,7 @@ bool NgramTable::ReadCached(std::uint32_t row, float* dst) {
     return false;
   }
   const bool hit = entry.valid && entry.row == row;
-  if (hit) {
+  if (hit && dst != nullptr) {
     DecodeRow(cache_rows_.data() + slot * row_bytes_, dst, row);
   }
   entry.busy.clear(std::memory_order_release);
@@ -305,7 +307,8 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
     entry->valid = true;
     entry->busy.clear(std::memory_order_release);
   }
-  DecodeRow(base + (offset - begin), dst, row);
+  if (dst != nullptr)
+    DecodeRow(base + (offset - begin), dst, row);
   return true;
 }
 
@@ -313,10 +316,25 @@ void NgramTable::Worker() {
   std::vector<std::uint8_t> buf;
   std::unique_lock<std::mutex> lock(mutex_);
   for (;;) {
-    wake_.wait(lock,
-               [&] { return stop_ || (active_ && next_job_ < jobs_.size()); });
+    wake_.wait(lock, [&] {
+      return stop_ || (active_ && next_job_ < jobs_.size()) ||
+             next_prefetch_ < prefetch_.size();
+    });
     if (stop_) {
       return;
+    }
+    if (!(active_ && next_job_ < jobs_.size())) {
+      // No gather needs a reader: warm the cache with one prefetched row.
+      const std::uint32_t row = prefetch_[next_prefetch_++];
+      if (next_prefetch_ == prefetch_.size()) {
+        prefetch_.clear();
+        next_prefetch_ = 0;
+      }
+      lock.unlock();
+      if (!ReadCached(row, nullptr))
+        (void)ReadOne(row, nullptr, buf, nullptr);
+      lock.lock();
+      continue;
     }
     // Large gathers amortize the queue lock. Small gathers keep one read
     // per worker, so decode does not serialize its few rows into a batch.
@@ -480,6 +498,25 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
       wake_.notify_one();
   }
   return true;
+}
+
+void NgramTable::Prefetch(std::span<const std::uint32_t> rows) {
+  std::size_t queued = 0;
+  {
+    const std::lock_guard lock(mutex_);
+    for (const std::uint32_t row : rows) {
+      if (row >= rows_ || prefetch_.size() - next_prefetch_ >= kMaxPrefetch)
+        continue;
+      prefetch_.push_back(row);
+      ++queued;
+    }
+  }
+  if (queued >= workers_.size()) {
+    wake_.notify_all();
+  } else {
+    for (std::size_t i = 0; i < queued; ++i)
+      wake_.notify_one();
+  }
 }
 
 bool NgramTable::WaitRead() {
