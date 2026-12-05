@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -46,6 +47,14 @@ struct DefaultStagesImpl {
 }  // namespace gufo::ext::qwen::qwen4
 
 namespace gufo::models::qwen4_35b_a3b::rocm {
+
+/// Completion count of Executor::WaitAsleep's host functions.
+struct HostWake {
+  std::mutex mutex;
+  std::condition_variable ready;
+  std::uint64_t armed{0};  ///< host functions queued (waiting thread only)
+  std::uint64_t done{0};   ///< host functions run
+};
 
 class SnapshotAllocator;
 struct ArgmaxCandidate;
@@ -950,10 +959,16 @@ private:
                bool draft_subset) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
-  /// can wait for disk reads while the GPU computes it.
+  /// can wait for disk reads while the GPU computes it. `relaxed` waits
+  /// for a long eager pass without spinning (WaitAsleep).
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
-           bool synchronize = true) const;
+           bool synchronize = true, bool relaxed = false) const;
+  /// Waits for `event` without spinning: the thread sleeps until a host
+  /// function queued behind the event runs on HIP's interrupt-driven
+  /// callback thread.
+  bool WaitAsleep(hipEvent_t event, const char* what,
+                  std::string* error_msg) const;
   /// The host-side dispatch state a pass advances. A pass that is executed
   /// and then recorded again must restore it first (Run).
   [[nodiscard]] auto DispatchState() const {
@@ -1071,6 +1086,10 @@ private:
   /// False on replay, which executes no host dispatch or membership queries.
   mutable bool capturing_{false};
   hipEvent_t counts_ready_{nullptr};
+  hipEvent_t pass_done_{nullptr};  ///< end of a relaxed Run
+  /// Runs WaitAsleep's host functions beside the work stream.
+  hipStream_t notify_stream_{nullptr};
+  mutable HostWake wake_;
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<BlasLt> blaslt_;
 

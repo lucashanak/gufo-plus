@@ -6,6 +6,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -94,6 +95,10 @@ WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 constexpr std::uint32_t kVecBatch = 8;
+// Eager passes of at least this many rows wait for the GPU in WaitAsleep:
+// HIP's waits spin a core, which takes package power from the GPU, and a
+// layer's shared expert alone keeps the GPU busy for longer than a wake-up.
+constexpr std::uint32_t kRelaxedWaitRows = 2048;
 /// Rows of one draft head projection: a batch drafts at most eight sessions.
 constexpr std::uint32_t kDraftHeadRows = 8;
 // Keep prompt arithmetic independent of chunk width. A scoped, per-thread
@@ -1029,8 +1034,13 @@ Executor::~Executor() {
   if (blas_ != nullptr) {
     (void)hipblasDestroy(blas_);
   }
-  if (counts_ready_ != nullptr) {
-    (void)hipEventDestroy(counts_ready_);
+  if (notify_stream_ != nullptr) {
+    (void)hipStreamSynchronize(notify_stream_);
+    (void)hipStreamDestroy(notify_stream_);
+  }
+  for (hipEvent_t event : {counts_ready_, pass_done_}) {
+    if (event != nullptr)
+      (void)hipEventDestroy(event);
   }
   for (hipEvent_t event :
        {side_start_, side_done_, prefetch_fork_, prefetch_done_}) {
@@ -1097,6 +1107,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
              "expert counts event", error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->pass_done_, hipEventDisableTiming),
+             "pass event", error_msg) ||
+      !Check(hipStreamCreateWithFlags(&e->notify_stream_, hipStreamNonBlocking),
+             "notify stream", error_msg) ||
       !Check(hipStreamCreate(&e->side_stream_), "side stream", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
              "side stream fork event", error_msg) ||
@@ -2589,8 +2603,12 @@ void Executor::RoutedHints(const DeviceTensor& w,
 
 bool Executor::WaitCounts(std::uint32_t n_tokens,
                           std::string* error_msg) const {
-  return !ExpertMatrixRows(n_tokens) ||
-         Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
+  if (!ExpertMatrixRows(n_tokens))
+    return true;
+  return n_tokens >= kRelaxedWaitRows
+             ? WaitAsleep(counts_ready_, "expert counts", error_msg)
+             : Check(hipEventSynchronize(counts_ready_), "expert counts",
+                     error_msg);
 }
 
 bool Executor::RouteHints(std::uint32_t n_tokens,
@@ -2607,7 +2625,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   if (!ExpertMatrixRows(n_tokens)) {
     return true;
   }
-  if (!Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg)) {
+  if (!WaitCounts(n_tokens, error_msg)) {
     return false;
   }
   // The F16 expert GEMM launches one block per (expert, row tile of its
@@ -4245,9 +4263,55 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
   return true;
 }
 
+namespace {
+
+void NotifyHost(void* data) {
+  auto* wake = static_cast<HostWake*>(data);
+  {
+    const std::lock_guard lock(wake->mutex);
+    ++wake->done;
+  }
+  wake->ready.notify_one();
+}
+
+}  // namespace
+
+bool Executor::WaitAsleep(hipEvent_t event, const char* what,
+                          std::string* error_msg) const {
+  hipError_t status = hipEventQuery(event);
+  if (status != hipErrorNotReady)
+    return Check(status, what, error_msg);
+  // HIP's event and stream waits spin a core unless the whole device runs
+  // in blocking-sync mode, and its marker signals raise no interrupt. A host
+  // function behind the event on a separate stream completes on the
+  // runtime's interrupt-driven callback thread; the work stream never waits
+  // for it. Only this executor's thread queues host functions: a ticket
+  // counts the ones actually queued, so a failed launch leaves no wait.
+  const std::uint64_t ticket = wake_.armed + 1;
+  if (!Check(hipStreamWaitEvent(notify_stream_, event, 0), what, error_msg) ||
+      !Check(hipLaunchHostFunc(notify_stream_, NotifyHost, &wake_), what,
+             error_msg)) {
+    return false;
+  }
+  wake_.armed = ticket;
+  std::unique_lock lock(wake_.mutex);
+  while (wake_.done < ticket) {
+    // A faulted device never runs the host function: look every second.
+    if (wake_.ready.wait_for(lock, std::chrono::seconds(1)) ==
+        std::cv_status::timeout) {
+      lock.unlock();
+      status = hipEventQuery(event);
+      if (status != hipErrorNotReady && status != hipSuccess)
+        return Check(status, what, error_msg);
+      lock.lock();
+    }
+  }
+  return true;
+}
+
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
-                   bool synchronize) const {
+                   bool synchronize, bool relaxed) const {
   // Every pass (and so every capture) ends with its weight prefetches joined.
   const auto body = [&] {
     struct Join {
@@ -4335,6 +4399,10 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     }
     session.warmed_.insert(key);
   }
+  if (synchronize && relaxed && !graph)
+    return Check(hipEventRecord(pass_done_, stream_), "pass event",
+                 error_msg) &&
+           WaitAsleep(pass_done_, "forward", error_msg);
   return !synchronize ||
          Check(hipStreamSynchronize(stream_), "forward", error_msg);
 }
@@ -4570,7 +4638,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (graph && ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
-  if (!Run(session, key, graph, body, error_msg)) {
+  // Long eager passes wait for the GPU asleep; meanwhile EnsureKv's
+  // map-ahead backs the next pass's K/V rows on the page pool's thread.
+  if (!Run(session, key, graph, body, error_msg, true, n >= kRelaxedWaitRows)) {
     return false;
   }
   if (chain) {
@@ -6337,7 +6407,7 @@ bool Executor::MtpForward(Session& session,
                    graph ? graph_pool : pool, hidden_source, output.trace,
                    output.kv_only, subset);
   };
-  if (!Run(session, key, graph, body, error_msg)) {
+  if (!Run(session, key, graph, body, error_msg, true, n >= kRelaxedWaitRows)) {
     return false;
   }
   if (output.token != nullptr) {
