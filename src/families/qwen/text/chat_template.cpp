@@ -133,7 +133,8 @@ bool IsQwen36Artifact(const core::GgufReader& reader) {
 bool IsQwen4EncodingTemplate(std::string_view value) {
   const std::string hash = TemplateSha256(value);
   return hash == QwenChatTemplate::OfficialQwen4TemplateSha256() ||
-         hash == QwenChatTemplate::UnslothQwen4TemplateSha256();
+         hash == QwenChatTemplate::UnslothQwen4TemplateSha256() ||
+         hash == QwenChatTemplate::GgmlOrgQwen4TemplateSha256();
 }
 
 bool IsQwen4Artifact(const core::GgufReader& reader) {
@@ -392,11 +393,11 @@ void AppendToolCalls(std::string& output,
     output.append(QwenToolSyntax::kCallOpen);
     output.push_back('\n');
     output.append(QwenToolSyntax::kFunctionOpen);
-    output.append(call.name);
+    AppendContent(output, content_spans, call.name);
     output.append(">\n");
     for (const auto& argument : call.arguments) {
       output.append(QwenToolSyntax::kParameterOpen);
-      output.append(argument.name);
+      AppendContent(output, content_spans, argument.name);
       output.append(">\n");
       AppendContent(output, content_spans, argument.value);
       output.push_back('\n');
@@ -532,13 +533,14 @@ std::optional<std::string> RenderQwen4(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
     const ChatTemplateOptions& options, std::string* error_msg,
     std::vector<std::size_t>* image_offsets, std::size_t* stable_prefix_bytes,
-    std::vector<ContentSpan>* content_spans) {
+    std::vector<ContentSpan>* content_spans,
+    std::vector<const ChatMessage*>* rendered_order) {
   const auto fail = [&](std::string message) {
     if (error_msg != nullptr)
       *error_msg = std::move(message);
     return std::nullopt;
   };
-  const auto order = Qwen4MessageOrder(messages);
+  auto order = Qwen4MessageOrder(messages);
 
   std::string output;
   output.append(kImStart).append("system\nReasoning effort is set to ");
@@ -619,6 +621,8 @@ std::optional<std::string> RenderQwen4(
     output.append(GenerationPrompt(options.enable_thinking, options.dialect));
   if (output.size() > options.max_output_bytes)
     return fail("Prompt exceeded max output bytes after generation prompt");
+  if (rendered_order != nullptr)
+    *rendered_order = std::move(order);
   return output;
 }
 
@@ -700,11 +704,11 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial) {
       }
       const std::string spelled(body.substr(0, parameter_name_end));
       body.remove_prefix(parameter_name_end + 1);
-      auto close = body.find(QwenToolSyntax::kParameterClose);
       // The first closer that may still end the value once more arrives.
       auto hold = std::string_view::npos;
       const bool framed_value =
           body.starts_with('\n') || body.starts_with("\r\n");
+      std::size_t close;
       canonical_parameters &= framed_value;
       if (framed_value) {
         // The canonical Qwen delimiter includes the following newline. A line
@@ -816,6 +820,8 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial) {
                 : static_cast<std::size_t>(body.data() - text.data()) + close +
                       QwenToolSyntax::kParameterClose.size();
         result.end = result.progress;
+      } else {
+        close = body.find(QwenToolSyntax::kParameterClose);
       }
       if (close == std::string_view::npos || spelled.empty()) {
         if (framed_value && !spelled.empty()) {
@@ -839,15 +845,18 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial) {
         valid = false;
         break;
       }
-      const auto nested = body.find(QwenToolSyntax::kCallOpen);
-      if (!body.starts_with('\n') && !body.starts_with("\r\n") &&
-          nested < close &&
-          TrimAscii(body.substr(nested + QwenToolSyntax::kCallOpen.size()))
-              .starts_with(QwenToolSyntax::kFunctionOpen)) {
-        // Recover an unframed, unterminated legacy call at the next complete
-        // opener. A literal <tool_call> alone is always argument data.
-        valid = false;
-        break;
+      // Only unframed values can contain a recovery opener before close.
+      if (!framed_value) {
+        const auto nested =
+            body.substr(0, close).find(QwenToolSyntax::kCallOpen);
+        if (nested < close &&
+            TrimAscii(body.substr(nested + QwenToolSyntax::kCallOpen.size()))
+                .starts_with(QwenToolSyntax::kFunctionOpen)) {
+          // Recover an unframed, unterminated legacy call at the next complete
+          // opener. A literal <tool_call> alone is always argument data.
+          valid = false;
+          break;
+        }
       }
       const auto value = StripFramingNewlines(body.substr(0, close));
       call.parameters.push_back(
@@ -1010,7 +1019,10 @@ std::optional<std::string> QwenChatTemplate::Render(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
     const ChatTemplateOptions& options, std::string* error_msg,
     std::vector<std::size_t>* image_offsets, std::size_t* stable_prefix_bytes,
-    std::vector<ContentSpan>* content_spans) {
+    std::vector<ContentSpan>* content_spans,
+    std::vector<const ChatMessage*>* rendered_order) {
+  if (rendered_order != nullptr)
+    rendered_order->clear();
   if (image_offsets != nullptr)
     image_offsets->clear();
   if (content_spans != nullptr)
@@ -1036,7 +1048,7 @@ std::optional<std::string> QwenChatTemplate::Render(
   }
   if (options.dialect == QwenChatDialect::kQwen4) {
     return RenderQwen4(messages, tools, options, error_msg, image_offsets,
-                       stable_prefix_bytes, content_spans);
+                       stable_prefix_bytes, content_spans, rendered_order);
   }
 
   // The reference template accepts one leading system turn, but OpenAI clients

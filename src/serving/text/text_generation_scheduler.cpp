@@ -124,6 +124,7 @@ struct ScheduledRequest {
   std::shared_ptr<const TextPromptContext> prompt_context;
   bool cache_prompt{true};
   bool cache_persist{true};
+  bool cache_capture{true};
   std::size_t cache_prefix_tokens{0};
   // Align the prompt to a live frontier when admitted (#1154); the value
   // says whether a chat template trimmed reply whitespace.
@@ -684,29 +685,21 @@ struct TextGenerationScheduler::Impl {
         scheduler_policy.stall_timeout.count() < 0) {
       throw std::invalid_argument("invalid text scheduler limits");
     }
-    incremental_prefill_supported =
-        runner_pool->runner().Descriptor().capabilities.incremental_prefill;
+    const auto capabilities = runner_pool->runner().Descriptor().capabilities;
+    incremental_prefill_supported = capabilities.incremental_prefill;
     // Leaving the final selected token unexecuted saves a decode step only
     // when no state outlives the request. A retained frontier covers every
     // generated token, as after EOS or a multi-token step, so the next turn
     // continues the same history whether or not this one ran speculatively.
-    skip_final_advance =
-        !runner_pool->runner()
-             .Descriptor()
-             .capabilities.final_token_advance_required &&
-        !runner_pool->runner().Descriptor().capabilities.prefix_reuse;
-    incremental_text_is_exact = runner_pool->runner()
-                                    .Descriptor()
-                                    .capabilities.incremental_text_is_exact;
-    multi_token_decode =
-        runner_pool->runner().Descriptor().capabilities.multi_token_decode;
-    batched_multi_token_decode = runner_pool->runner()
-                                     .Descriptor()
-                                     .capabilities.batched_multi_token_decode;
+    skip_final_advance = !capabilities.final_token_advance_required &&
+                         !capabilities.prefix_reuse;
+    incremental_text_is_exact = capabilities.incremental_text_is_exact;
+    multi_token_decode = capabilities.multi_token_decode;
+    constrained_multi_token_decode =
+        capabilities.constrained_multi_token_decode;
+    batched_multi_token_decode = capabilities.batched_multi_token_decode;
     batched_multi_token_decode_max_width =
-        runner_pool->runner()
-            .Descriptor()
-            .capabilities.batched_multi_token_decode_max_width;
+        capabilities.batched_multi_token_decode_max_width;
     device_lost_requests.reserve(runner_pool->capacity());
     PrepareStructuredOutput(runner_pool->runner());
     worker = std::jthread(
@@ -1238,7 +1231,8 @@ struct TextGenerationScheduler::Impl {
     const std::span<const TextRunnerToken> prompt(request->prompt);
     for (const auto* list : residents) {
       for (const auto& resident : *list) {
-        if (IsTerminal(resident) || !resident->runner_request ||
+        if (IsTerminal(resident) || !resident->cache_capture ||
+            !resident->runner_request ||
             resident->runner_request.prefill_complete())
           continue;
         const auto other = resident->runner_request.prompt();
@@ -1296,9 +1290,9 @@ struct TextGenerationScheduler::Impl {
   /// regardless of when its HTTP request arrived.
   void AlignToLiveFrontier(ScheduledRequest& request) const {
     const auto chat_template = std::exchange(request.align_frontier, {});
-    if (!chat_template ||
-        !runner_pool->AlignToLiveFrontier(
-            request.prompt, request.cache_prefix_tokens, *chat_template))
+    if (!chat_template || !runner_pool->AlignToLiveFrontier(
+                              request.prompt, request.prompt_context,
+                              request.cache_prefix_tokens, *chat_template))
       return;
     // The aligned prompt stays below the context; keep its output room.
     const auto context = runner_pool->runner().Descriptor().max_context;
@@ -1448,9 +1442,8 @@ struct TextGenerationScheduler::Impl {
   // between two checks.
   static constexpr std::size_t kStateLeadTokens = 1024;
 
-  /// Reserves the tokens `request` claims at admission, reclaiming idle
-  /// sessions' state when short. False when they do not fit now; throws
-  /// for a request that can never fit.
+  /// Reserves the tokens `request` claims at admission, reclaiming idle state
+  /// when short; throws when `request` can never fit.
   [[nodiscard]] bool ReserveState(
       const std::shared_ptr<ScheduledRequest>& request) {
     if (request->state_ticket)
@@ -1463,8 +1456,10 @@ struct TextGenerationScheduler::Impl {
           "prompt has " + std::to_string(request->prompt.size()) +
               " tokens but the shared session state holds at most " +
               std::to_string(runner_pool->MaxPromptTokens()));
-    auto ticket = runner_pool->ReserveState(*tokens, request->prompt,
-                                            request->prompt_context.get());
+    auto ticket = runner_pool->ReserveState(
+        *tokens, request->prompt, request->prompt_context.get(),
+        request->cache_prompt, request->cache_prefix_tokens,
+        request->cache_capture);
     if (!ticket)
       return false;
     request->state_ticket = std::move(*ticket);
@@ -1732,7 +1727,8 @@ struct TextGenerationScheduler::Impl {
             // estimate leaves the decision to the cache's own cost bound.
             request->publication_wait_exhausted
                 ? request->publication.checkpoint_id
-                : 0);
+                : 0,
+            request->cache_capture);
         // What the session did not claim returns to the budget.
         request->state_ticket.reset();
         // Each admission may restore or capture a checkpoint of its own.
@@ -1970,10 +1966,16 @@ struct TextGenerationScheduler::Impl {
       // Snapshot capture and work for other requests are outside this step.
       return Clock::now();
     }
+    // A multi-token step that then waited for its prompt snapshot may have
+    // published a previewed token or stop already (PrepareFirstSnapshot).
+    if (request->preview_stops && !PrepareFirstSnapshot(request))
+      return std::nullopt;
     request->phase.store(TextRequestPhase::kDecoding,
                          std::memory_order_release);
     const auto decode_start = Clock::now();
     const auto selection = request->runner_request.SelectNext();
+    if (request->preview_token && request->preview_token != selection.token)
+      throw std::runtime_error("first-token preview disagrees with decoding");
     if (selection.stop) {
       PublishTerminalLogprobs(request, selection.logprobs);
       request->result.decode_ms +=
@@ -1983,7 +1985,7 @@ struct TextGenerationScheduler::Impl {
       return std::nullopt;
     }
 
-    if (!PublishSelection(request, selection)) {
+    if (!PublishDecodedSelection(request, selection)) {
       return std::nullopt;
     }
     request->result.decode_ms +=
@@ -2117,7 +2119,8 @@ struct TextGenerationScheduler::Impl {
 
   void StepDecode(const std::shared_ptr<ScheduledRequest>& request) {
     consecutive_active_prefill_chunks = 0;
-    if (multi_token_decode) {
+    if (multi_token_decode || (constrained_multi_token_decode &&
+                               request->runner_request.greedy_constrained())) {
       // A batched plain advance can defer a published token for snapshot
       // capture. The multi-token step rejects a pending token, so advance it
       // first, as the plain path below does through PrepareDecode.
@@ -2955,6 +2958,7 @@ struct TextGenerationScheduler::Impl {
   bool skip_final_advance{false};
   bool incremental_text_is_exact{false};
   bool multi_token_decode{false};
+  bool constrained_multi_token_decode{false};
   bool batched_multi_token_decode{false};
   std::size_t batched_multi_token_decode_max_width{0};
   mutable std::mutex queue_mutex;
@@ -3291,17 +3295,13 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->prompt_context = std::move(metadata.prompt_context);
   request->cache_prompt = metadata.cache_prompt;
   request->cache_persist = metadata.cache_persist;
+  request->cache_capture = metadata.cache_capture;
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
   // A client replays the previous answer as text, and the next prompt's
   // tokenization of it need not match the sampled tokens (#1154). Comparing
-  // that text needs exact per-token decoding, and a prompt context must
-  // allow the rewrite.
-  const auto* prompt_context = request->prompt_context.get();
-  if (metadata.cache_prompt &&
-      (prompt_context == nullptr ||
-       (prompt_context->TokenizationIndependent() &&
-        prompt_context->cache_identity.empty())) &&
-      impl_->incremental_text_is_exact)
+  // that text needs exact per-token decoding. A prompt context with image
+  // positions decides at admission whether it can move them (#1539).
+  if (metadata.cache_prompt && impl_->incremental_text_is_exact)
     request->align_frontier = metadata.chat_template;
   request->stop_at_eos = metadata.stop_at_eos;
   request->requested_max_tokens = max_tokens;
@@ -3331,8 +3331,13 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->deadline = metadata.deadline;
   if (!request->deadline.has_value() &&
       impl_->scheduler_policy.request_timeout.count() > 0) {
+    const auto timeout = impl_->scheduler_policy.request_timeout;
+    const auto remaining = Clock::time_point::max() - request->request_start;
     request->deadline =
-        request->request_start + impl_->scheduler_policy.request_timeout;
+        timeout >
+                std::chrono::duration_cast<std::chrono::milliseconds>(remaining)
+            ? Clock::time_point::max()
+            : request->request_start + timeout;
   }
   request->max_output_bytes =
       impl_->scheduler_policy.max_output_bytes_per_request;
@@ -3404,12 +3409,12 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
       throw TextGenerationError(TextGenerationErrorCode::kDeviceLost,
                                 kDeviceLostMessage);
     }
-    // Queued requests first claim the free sessions; only the rest wait, so
-    // only they count against the pending limits. `--max-pending 0` thus
-    // admits work for a free session and refuses everything else (#1206).
+    // Queued requests take free sessions first. A zero limit still allows
+    // a free session and refuses work that would have to wait (#1206).
     const std::size_t free_sessions = impl_->FreeSessions();
-    if (impl_->queued_count >=
-        impl_->scheduler_policy.max_pending_requests + free_sessions) {
+    if (impl_->queued_count >= free_sessions &&
+        impl_->queued_count - free_sessions >=
+            impl_->scheduler_policy.max_pending_requests) {
       refused = true;
       refusal_code = TextGenerationErrorCode::kQueueFull;
       refusal_message = "text generation pending queue is full";
@@ -3423,9 +3428,9 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
           });
       const std::size_t client_queued =
           client != impl_->queued_clients.end() ? client->requests.size() : 0;
-      if (client_queued >=
-          impl_->scheduler_policy.max_pending_requests_per_client +
-              free_sessions) {
+      if (client_queued >= free_sessions &&
+          client_queued - free_sessions >=
+              impl_->scheduler_policy.max_pending_requests_per_client) {
         refused = true;
         refusal_code = TextGenerationErrorCode::kClientQueueFull;
         refusal_message = "text generation client pending queue is full";

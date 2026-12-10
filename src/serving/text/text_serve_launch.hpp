@@ -52,6 +52,9 @@ struct TextServeConfig {
   /// 0 sizes every session for its full context.
   std::size_t kv_cache_bytes = 0;
   TextRunnerRamCacheOptions cache_ram;
+  /// --cache-ram-reserve-bytes: host RAM the cache leaves to the OS and
+  /// other processes. Missing keeps the default reserve and automatic budget.
+  std::optional<std::uint64_t> cache_ram_reserve_bytes;
   std::filesystem::path cache_disk_directory;
   std::size_t cache_disk_bytes =
       TextRunnerDiskCacheOptions::kDefaultCapacityBytes;

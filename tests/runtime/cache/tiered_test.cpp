@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <future>
@@ -18,9 +19,13 @@
 namespace {
 bool watch_allocations{};
 std::size_t watched_allocations{};
+// Fails the allocation this many allocations ahead; negative never fails.
+thread_local std::int64_t fail_allocation_after{-1};
 }  // namespace
 // Observe physical allocation before a rejected ledger admission.
 void* operator new(std::size_t bytes) {
+  if (fail_allocation_after >= 0 && fail_allocation_after-- == 0)
+    throw std::bad_alloc();
   if (watch_allocations)
     ++watched_allocations;
   if (void* pointer = std::malloc(bytes ? bytes : 1))
@@ -38,6 +43,19 @@ using namespace gufo::cache;
 using namespace gufo::cache::testing;
 namespace fs = std::filesystem;
 namespace {
+// Overwrites the first byte of a payload file in place. The store skips the
+// checksum of a file it verified while its inode, size, mtime and ctime are
+// unchanged, and Linux stamps those times from a coarse clock, so a write in
+// the same tick as the file's last change can leave them all equal. Moving
+// mtime forward makes the store check the file again.
+void Corrupt(const fs::path& path) {
+  {
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    file.put('\xff');
+  }
+  fs::last_write_time(path,
+                      fs::last_write_time(path) + std::chrono::seconds(1));
+}
 void DeeperDiskAndRAMEviction() {
   TieredFixture f;
   f.Append(3, 0);
@@ -149,10 +167,7 @@ void CorruptionInvalidatesAllDependents() {
   const auto chunk = first->Manifest().components[0].chunks[0];
   assert(chunk == second->Manifest().components[0].chunks[0]);
   const auto path = f.directory.path / "v2/chunks" / DiskFileName(chunk.file);
-  {
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    file.put('\xff');
-  }
+  Corrupt(path);
   auto destination = f.adapter.CreateSlot(f.guard);
   TransferTiming timing;
   bool fallback{};
@@ -772,12 +787,7 @@ void PublicationCorruptionQuarantinesImmediately() {
     assert(rejected && !description->Quarantined());
     assert(description->Pin() && f.index.Lookup(f.Query()).selected);
 
-    {
-      std::fstream file(
-          f.directory.path / "v2/chunks" / DiskFileName(chunk.file),
-          std::ios::binary | std::ios::in | std::ios::out);
-      file.put('\xff');
-    }
+    Corrupt(f.directory.path / "v2/chunks" / DiskFileName(chunk.file));
     if (queued) {
       PersistenceQueue queue(f.ledger, f.streams, 1, 1, [] { return true; });
       assert(queue.TrySubmit(
@@ -820,12 +830,7 @@ void RepublishedQuarantineCannotRehabilitateOldRAM() {
     manifest.checkpoint = {999};
     manifest.components.resize(1);
     const auto chunk = manifest.components[0].chunks[0];
-    {
-      std::fstream file(
-          f.directory.path / "v2/chunks" / DiskFileName(chunk.file),
-          std::ios::binary | std::ios::in | std::ios::out);
-      file.put('\xff');
-    }
+    Corrupt(f.directory.path / "v2/chunks" / DiskFileName(chunk.file));
     TransferTiming timing;
     bool failed{};
     try {
@@ -989,6 +994,44 @@ void CatalogAdmissionFailures() {
     assert(f.catalog.EvictOne());
     assert(f.catalog.Size() == 0 && f.catalog.MetadataBytes() == 0);
   }
+}
+// A reference joining a file another record already holds grows that file's
+// arrays. An allocation failure anywhere in tracking leaves the first record's
+// references, their charges and the ledger as they were.
+void CatalogSharedReferenceAllocationFailures() {
+  TieredFixture f;
+  f.Append(8, 4);
+  auto first = f.Capture();
+  auto a = f.Publish(*first);
+  f.Append(8, 8);
+  auto second = f.Capture();
+  auto b = f.Publish(*second, false);
+  assert(a->Manifest().components[0].chunks[0] ==
+         b->Manifest().components[0].chunks[0]);
+  const auto baseline = f.ledger.Snapshot().total_bytes;
+  const auto metadata = f.catalog.MetadataBytes();
+  bool completed{};
+  for (std::int64_t failure = 0; failure < 512 && !completed; ++failure) {
+    fail_allocation_after = failure;
+    try {
+      f.catalog.Track(second->Id());
+      completed = true;
+    } catch (const std::bad_alloc&) {
+    }
+    fail_allocation_after = -1;
+    if (!completed) {
+      assert(f.catalog.Size() == 1 && f.catalog.MetadataBytes() == metadata);
+      assert(f.ledger.Snapshot().total_bytes == baseline);
+      (void)f.catalog.RecordsForTesting();
+    }
+  }
+  assert(completed && f.catalog.Size() == 2);
+  (void)f.catalog.RecordsForTesting();
+  // Retiring the leaf releases its charge on the shared file; the prefix
+  // keeps its own.
+  assert(f.catalog.EvictOne());
+  assert(f.catalog.Size() == 1 && f.catalog.MetadataBytes() == metadata);
+  (void)f.catalog.RecordsForTesting();
 }
 // Publishes a checkpoint that holds only its token list and one private file
 // of its own, TieredFile(3, id), so metadata dominates the way a long
@@ -1516,7 +1559,8 @@ void VisitGeneratedRebuildsDurableOnlyPaths() {
     f.index.DropResident(entry);
   const auto visit = [&] {
     std::vector<std::vector<Token>> seen;
-    f.index.VisitGenerated(identity, [&](std::span<const Token> tokens) {
+    f.index.VisitGenerated(identity, [&](std::span<const Token> tokens,
+                                         std::span<const std::uint8_t>) {
       // Reentrant const lookups stay valid.
       (void)f.index.CachedPrefixTokens(
           {identity, tokens, InputIdentity(tokens.size()), 0});
@@ -2521,6 +2565,7 @@ int main(int argc, char** argv) {
   InvalidUnusedRAMComponentStillSelectsMixed();
   DurableAvailabilityAdmissionOrder();
   CatalogAdmissionFailures();
+  CatalogSharedReferenceAllocationFailures();
   DiskMetadataAllowanceRule();
   CatalogMetadataTracksAdmissionAndRetirement();
   MetadataAllowanceEvictsInsteadOfFillingTheLedger();

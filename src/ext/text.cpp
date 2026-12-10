@@ -143,8 +143,14 @@ TextModelRunner::BuildReasoningBudget(std::size_t tokens,
   } else {
     const auto opened =
         std::ranges::find(prompt.rbegin(), prompt.rend(), start.front());
-    if (opened != prompt.rend())
-      budget->prompt.assign(opened.base(), prompt.end());
+    if (opened != prompt.rend()) {
+      const auto tail =
+          prompt.last(static_cast<std::size_t>(prompt.end() - opened.base()));
+      if (std::ranges::none_of(tail, [&](auto token) {
+            return std::ranges::find(budget->ends, token) != budget->ends.end();
+          }))
+        budget->prompt.assign(tail.begin(), tail.end());
+    }
   }
   const std::lock_guard lock(constraint_mutex_);
   if (!partial_utf8_ && VocabularySize() != 0) {
@@ -240,8 +246,6 @@ std::string_view BuiltinToolDialectId(
   switch (format) {
     case Format::kQwen:
       return "qwen";
-    case Format::kDeepSeek:
-      return "deepseek";
     case Format::kJson:
       break;
   }
