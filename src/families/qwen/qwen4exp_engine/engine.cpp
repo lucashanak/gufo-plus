@@ -1988,6 +1988,18 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->draft_sampler = sampler.WithoutConstraint();
   pending->draft_sampler->Accept(static_cast<sampling::TokenId>(anchor));
   pending->chain = {anchor};
+  // The verification gather reads each chain token's PLE rows. Decoding
+  // alone, start their disk reads as the chain grows, so they overlap the
+  // predictor steps instead of the trunk's first layer (DecodeBatchImpl
+  // prefetches its own chains).
+  std::size_t prefetched = 0;
+  const auto prefetch = [&] {
+    if (!defer_head && pending->chain.size() > prefetched) {
+      exec.PrefetchNgram(*session_, pending->chain, prefetched);
+      prefetched = pending->chain.size();
+    }
+  };
+  prefetch();
   pending->draft = draft_token_;
   pending->width = width;
   pending->gated = true;
@@ -2056,6 +2068,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // (thinking-heavy copy prompts +5.5%; resumed copies keep their rule).
   if (AppendLookup(*pending, stop_at_eos, 3, sampled,
                    d2 && copy_trust_ < 0.5F)) {
+    prefetch();
     return defer_head || d2 || DraftCatchUp(anchor, false, error_msg);
   }
   pending->lookup_cap = std::min(pending->lookup_cap, cap);
@@ -2128,11 +2141,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
         }
       }
       AppendDraft(*pending);
+      prefetch();
       if (stop_at_eos && model_->IsStopToken(pending->chain.back())) {
         pending->width = pending->chain.size();
         break;
       }
       if (AppendLookup(*pending, stop_at_eos)) {
+        prefetch();
         break;
       }
       if (GateStops(*pending)) {
@@ -2675,6 +2690,19 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       pending[i] = {};
     }
   }
+  // The verification gather reads each chain token's PLE rows; start the
+  // disk reads of the anchors (and copies) now and of each draft as it is
+  // proposed, so they overlap drafting instead of the trunk's first layer.
+  std::vector<std::size_t> prefetched(requests.size(), 0);
+  const auto prefetch = [&](std::size_t i) {
+    const auto& chain = pending[i].chain;
+    if (chain.size() > prefetched[i]) {
+      exec.PrefetchNgram(*requests[i].session->session_, chain, prefetched[i]);
+      prefetched[i] = chain.size();
+    }
+  };
+  for (std::size_t i = 0; i < requests.size(); ++i)
+    prefetch(i);
   std::vector<AdvanceRequest> catchup;
   std::vector<std::uint8_t> propose;
   for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -2687,6 +2715,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   if (!DraftCatchUpBatch(catchup, error_msg, propose))
     return false;
   D2ProposeBatch(requests, pending);
+  for (std::size_t i = 0; i < requests.size(); ++i)
+    prefetch(i);
   // Each round shares predictor projections across ready sessions.
   // Attention state, proposal distributions and RNG streams stay private.
   for (;;) {
@@ -2740,10 +2770,13 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       if (requests[i].stop_at_eos &&
           session.model_->IsStopToken(p.chain.back())) {
         p.width = p.chain.size();
+        prefetch(i);
         continue;
       }
-      if (session.AppendLookup(p, requests[i].stop_at_eos))
+      if (session.AppendLookup(p, requests[i].stop_at_eos)) {
+        prefetch(i);
         continue;
+      }
       if (GateStops(p)) {
         if (batch_drafts && !p.sampled &&
             p.draft_confidence < kMtpBatchDropProbability) {
@@ -2756,8 +2789,10 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
           (void)session.AppendGrammarDraft(p, *requests[i].sampler,
                                            requests[i].stop_at_eos, 1);
         p.width = p.chain.size();
+        prefetch(i);
         continue;
       }
+      prefetch(i);
       if (p.chain.size() < p.width)
         bodies.push_back({requests[i].session->session_.get(),
                           std::span<const std::int32_t>(&p.draft, 1), -1});

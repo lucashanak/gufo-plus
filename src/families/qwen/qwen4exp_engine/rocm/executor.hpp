@@ -772,6 +772,12 @@ public:
     return options_.max_verify;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
+  /// Queues the PLE rows of `tokens[first..)` that a forward of `tokens`
+  /// after the session's n-gram history will gather, so the readers load
+  /// them while the step's drafts are still being proposed.
+  void PrefetchNgram(const Session& session,
+                     std::span<const std::int32_t> tokens,
+                     std::size_t first) const;
   /// The heads of every trunk layer (see DeviceModel).
   [[nodiscard]] const MixerHeads& trunk_heads() const noexcept {
     return model_->trunk_heads();
