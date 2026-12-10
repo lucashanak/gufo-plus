@@ -34,6 +34,14 @@ set_tests_properties(qwen4exp.continuation_layout PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_continuation_layout_test)
 
+add_executable(qwen4exp_lookup_sources_test lookup_sources_test.cpp)
+target_include_directories(qwen4exp_lookup_sources_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_lookup_sources_test PRIVATE gufo_core)
+add_test(NAME qwen4exp.lookup_sources COMMAND qwen4exp_lookup_sources_test)
+set_tests_properties(qwen4exp.lookup_sources PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_lookup_sources_test)
+
 add_executable(qwen4exp_ngram_test ngram_test.cpp)
 target_include_directories(qwen4exp_ngram_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_ngram_test PRIVATE gufo_qwen_qwen4exp_model)
