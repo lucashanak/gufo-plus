@@ -158,8 +158,10 @@ std::shared_ptr<models::qwen36_35b_a3b::Model> LoadQwen36Model(
                  "--min-draft-tokens 1\n";
     return nullptr;
   }
-  if (!opt.mtp_model_path.empty() || !opt.vision_model_path.empty() ||
-      !opt.image_paths.empty()) {
+  // prompt and bench name the artifact itself as the MTP model when it holds
+  // the MTP block (server::DefaultMtpModelPath, #1853).
+  if ((!opt.mtp_model_path.empty() && opt.mtp_model_path != opt.model_path) ||
+      !opt.vision_model_path.empty() || !opt.image_paths.empty()) {
     std::cerr << "Qwen3.6 is text-only and uses its native MTP block; "
                  "remove --mtp-model, --mmproj and --image\n";
     return nullptr;
@@ -275,7 +277,8 @@ int RunQwen36BenchmarkImpl(
                  "or off\n";
     return 1;
   }
-  if (!options.mtp_model_path.empty()) {
+  if (!options.mtp_model_path.empty() &&
+      options.mtp_model_path != options.model_path) {
     std::cerr << "Error: Qwen3.6-35B-A3B MTP is native to the artifact; "
                  "remove --mtp-model\n";
     return 1;

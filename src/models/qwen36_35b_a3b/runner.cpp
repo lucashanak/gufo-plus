@@ -658,7 +658,10 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen36TextRunner(
     return fail(
         "Qwen3.6-35B-A3B HTTP models support only MTP speculative decoding "
         "(--speculative mtp)");
-  if (use_mtp && !speculative.draft_model_path.empty())
+  // gufo serve names the artifact itself as the MTP model when it holds the
+  // MTP block (server::DefaultMtpModelPath, #1853).
+  if (use_mtp && !speculative.draft_model_path.empty() &&
+      speculative.draft_model_path != options.model_path)
     return fail(
         "Qwen3.6-35B-A3B MTP is native to the model artifact; omit "
         "--mtp-model");
