@@ -4,6 +4,8 @@
 # model probes are built explicitly, once per model, under the model's name.
 # Tests that need a model's artifacts stay with the model
 # (tests/models/qwen38_flash_next/). Targets are spelled out, not generated,
+# Fork: Flash-Next stays on its own engine, so the Flash-Next probes below
+# build only where Flash-Next is a qwen4exp provider (traits.hpp).
 # so the ownership audit (check-extension-isolation.py) can attribute them.
 
 add_custom_target(qwen4exp_tests)
@@ -86,7 +88,7 @@ add_dependencies(qwen4exp_tests qwen4exp_prompt_lookup_test)
 # The F32 oracle alone, under each model's name (reference_probe).
 set_source_files_properties(reference_probe.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 
-if (TARGET gufo_qwen38_flash_next)
+if (TARGET gufo_qwen38_flash_next AND EXISTS ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/traits.hpp)
   add_executable(qwen38_flash_next_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
   target_include_directories(qwen38_flash_next_reference_probe PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(qwen38_flash_next_reference_probe PRIVATE
@@ -280,7 +282,7 @@ target_link_libraries(qwen4exp_routed_gemm_bench PRIVATE qwen4exp_test_hip)
 # gpu_probe under each model's name: logits against the F32 oracle, MTP audits
 # and cost calibration, launched through the model's own Ops().
 
-if (TARGET gufo_qwen38_flash_next_hip)
+if (TARGET gufo_qwen38_flash_next_hip AND EXISTS ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/traits.hpp)
   add_executable(qwen38_flash_next_gpu_probe EXCLUDE_FROM_ALL gpu_probe.cpp mtp_audit.cpp)
   target_compile_definitions(qwen38_flash_next_gpu_probe PRIVATE
     "QWEN4EXP_PROBE_MODEL_OPS=\"src/models/qwen38_flash_next/kernels/rocm/model_ops.hpp\""
