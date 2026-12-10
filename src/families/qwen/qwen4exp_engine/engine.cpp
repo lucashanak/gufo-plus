@@ -1914,14 +1914,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
           *session_, exec.YarnLevelFor(tokens_.size() + cap + 1), error_msg)) {
     return false;
   }
-  // Head eligibility is speculative::DraftSubsetAllowed. Sampled cohorts are
-  // never jointly planned (DecodeBatchImpl), so a sampled request decides the
-  // same way alone and in any batch. A greedy request decoding alone has no
-  // peers to delay, so it drafts as on one session. Every request keeps the
-  // established length controller and AR backoff.
-  const bool allow_subset = speculative::DraftSubsetAllowed(
-      sampler.config().uses_random_sampling(), model_->DecodeConcurrency(),
-      occupancy, batch_drafts.has_value());
+  // Every request may draft through the small head (draft_vocab.hpp):
+  // greedy proposals never change the output, since the target verifies them
+  // over the full vocabulary with its penalties and grammar, and sampled
+  // proposals are corrected against the full target distribution. Every
+  // request keeps the established length controller and AR backoff.
   pending->policy_concurrency = MtpPolicyConcurrency(
       sampler.config().uses_random_sampling(), sampler.config().seed >= 0,
       batch_drafts.has_value(), occupancy);
@@ -2083,10 +2080,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       (void)AppendGrammarDraft(*pending, sampler, stop_at_eos, 1);
     return true;
   }
-  if (allow_subset && !SyncDraftVocab(error_msg))
+  if (!SyncDraftVocab(error_msg))
     return false;
   pending->draft_subset =
-      allow_subset && model_->draft_subset_ &&
+      model_->draft_subset_ &&
       draft_vocab_.Fits(
           anchor,
           [&](std::int32_t token) { return model_->InDraftSubset(token); },
