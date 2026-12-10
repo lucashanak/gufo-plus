@@ -332,8 +332,12 @@ void Executor::RoutedHints(const DeviceTensor& w,
 
 bool Executor::WaitCounts(std::uint32_t n_tokens,
                           std::string* error_msg) const {
-  return !ExpertMatrixRows(n_tokens) ||
-         Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
+  if (!ExpertMatrixRows(n_tokens))
+    return true;
+  return n_tokens >= kRelaxedWaitRows
+             ? WaitAsleep(counts_ready_, "expert counts", error_msg)
+             : Check(hipEventSynchronize(counts_ready_), "expert counts",
+                     error_msg);
 }
 
 bool Executor::RouteHints(std::uint32_t n_tokens,
@@ -351,7 +355,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   if (!ExpertMatrixRows(n_tokens)) {
     return true;
   }
-  if (!Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg)) {
+  if (!WaitCounts(n_tokens, error_msg)) {
     return false;
   }
   // The F16 expert GEMM launches one block per (expert, row tile of its
