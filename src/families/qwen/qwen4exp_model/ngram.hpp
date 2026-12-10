@@ -191,6 +191,10 @@ public:
   [[nodiscard]] bool Resident() const noexcept { return resident_; }
   /// Encoded bytes of the whole table: the memory LoadResident takes.
   [[nodiscard]] std::uint64_t EncodedBytes() const noexcept;
+  /// Queues rows for the readers to load into the row cache while no gather
+  /// needs them, so a later gather of the same rows finds them cached.
+  /// Never blocks; rows past a bounded backlog are dropped.
+  void Prefetch(std::span<const std::uint32_t> rows);
 
   [[nodiscard]] std::uint32_t RowDim() const noexcept { return row_dim_; }
   [[nodiscard]] std::uint64_t Rows() const noexcept { return rows_; }
@@ -219,7 +223,9 @@ private:
       bool resident, std::string* error_msg);
   /// Reads every encoded row into `rows`.
   bool ReadAllRows(std::vector<std::uint8_t>& rows, std::string* error_msg);
+  /// A null `dst` only probes the cache.
   bool ReadCached(std::uint32_t row, float* dst);
+  /// A null `dst` only fills the row cache (a prefetch).
   bool ReadOne(std::uint32_t row, float* dst, std::vector<std::uint8_t>& buf,
                NgramCounters* owner);
   void Worker();
@@ -262,6 +268,8 @@ private:
   std::vector<Copy> copies_;
   std::size_t next_job_{0};
   std::size_t pending_{0};
+  std::vector<std::uint32_t> prefetch_;
+  std::size_t next_prefetch_{0};
   bool active_{false};
   bool failed_{false};
   bool stop_{false};
