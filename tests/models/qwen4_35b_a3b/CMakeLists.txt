@@ -18,6 +18,13 @@ add_qwen4_35b_a3b_test(ngram gufo_qwen4_35b_a3b "cpu")
 add_qwen4_35b_a3b_test(mtp_sampling gufo_core "cpu")
 add_qwen4_35b_a3b_test(lookup_sources gufo_core "cpu")
 add_qwen4_35b_a3b_test(rope_scaling gufo_qwen4_35b_a3b "cpu")
+add_qwen4_35b_a3b_test(script_extension gufo_qwen4_35b_a3b "cpu")
+# DraftExtension lives in the HIP runtime library; the check needs only it and
+# the tokenizer.
+target_sources(qwen4_35b_a3b_script_extension_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/models/qwen4_35b_a3b/draft_extension.cpp)
+target_link_libraries(qwen4_35b_a3b_script_extension_test PRIVATE
+  gufo_qwen_text)
 
 add_executable(qwen4_35b_a3b_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen4_35b_a3b_reference_probe PRIVATE

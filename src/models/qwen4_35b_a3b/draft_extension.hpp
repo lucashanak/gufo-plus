@@ -10,32 +10,30 @@ class QwenTokenizer;
 
 namespace gufo::models::qwen4_35b_a3b {
 
-/// Tokens above the draft prefix that an MTP draft table takes on demand
-/// (draft_vocab.hpp, DraftVocab::CatchUp with an extension). The prefix is the
-/// vocabulary's early merges, which cover English and code, but Czech words
-/// mostly lie above it: in Qwen4's own Czech output about one token in six
-/// did, nearly every sentence brought a new one, and so 86-98% of Czech draft
-/// steps fell back to the full 400 MB head instead of the 160 MB prefix.
-///
-/// `ids` is every non-special token above the prefix whose text holds a Czech
-/// or Slovak accented letter, plus the most frequent unaccented tokens above
-/// the prefix in Qwen4's own Czech prose, chat and reasoning (kCzechTokens).
-/// `triggers` are the ones that move a request's table to the extension: the
-/// tokens holding a letter Czech and Slovak use but Spanish, French,
-/// Portuguese, Polish and German do not (č, ě, ř, ů, ž and the like). Text in
-/// those languages shares the acute vowels and some word pieces, but under
-/// seeded sampling it decoded no faster with the Czech rows, so it keeps its
-/// 1,024-row table; so does English that uses the list's markdown or emoji.
-/// Tokens are matched by their text, so a vocabulary without them just gets
-/// a smaller extension.
-///
-/// Only proposals change: the target verifies every drafted token over the
-/// full vocabulary, so greedy output is unchanged.
+/// Groups of tokens above the draft prefix that a request's MTP draft table
+/// takes on demand, each in whole (draft_vocab.hpp, DraftVocab::CatchUp with
+/// an extension). A group's `triggers` are the tokens, anywhere in the
+/// vocabulary, whose first commit adds the group to the request's table.
+/// Groups are disjoint and at most speculative::kDraftExtensionGroups. Only
+/// proposals change: the target verifies every drafted token over the full
+/// vocabulary, so greedy output does not.
+struct DraftExtensionGroup {
+  std::vector<std::int32_t> ids;       ///< ascending, above the prefix
+  std::vector<std::int32_t> triggers;  ///< ascending
+};
 struct DraftExtensionTokens {
-  std::vector<std::int32_t> ids;       ///< ascending
-  std::vector<std::int32_t> triggers;  ///< ascending, a subset of `ids`
+  std::vector<DraftExtensionGroup> groups;
 };
 
+/// One extension group per writing system: the non-special tokens above the
+/// draft prefix that are Latin words or word pieces with an optional leading
+/// space ("ování", " nebo"), and for each other script the tokens holding one
+/// of its letters (Greek, Cyrillic, Armenian, Hebrew, Arabic, the Indic
+/// scripts, Thai, Georgian, Hangul, Kana, Han). A group is triggered by any
+/// token holding one of its letters, for Latin one outside ASCII ("é", "ř"),
+/// so English and code keep their table until they write such a letter.
+/// Tokens are classified by their decoded text alone, so any vocabulary gets
+/// the groups its tokens fall into.
 [[nodiscard]] DraftExtensionTokens DraftExtension(
     const tokenization::QwenTokenizer& tokenizer, std::uint32_t prefix,
     std::uint32_t vocab);

@@ -1803,6 +1803,7 @@ bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
   }
   // Stale rows stay; an ID of -1 masks the slot.
   session.mtp_.draft_table_rows = model_->draft_table_rows();
+  session.mtp_.draft_extension = 0;
   return Check(hipMemsetAsync(session.mtp_.draft_ids + first, 0xFF,
                               (model_->draft_table_capacity() - first) *
                                   sizeof(std::int32_t),
@@ -1810,12 +1811,39 @@ bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
                "draft table clear", error_msg);
 }
 
-bool Executor::DraftTableExtended(const Session& session) const noexcept {
-  return model_->draft_extension().count != 0 &&
-         session.mtp_.draft_table_rows == model_->draft_table_capacity();
+namespace {
+
+/// Calls `run(first, count)` for each maximal run of consecutive extension
+/// groups set in `groups`, in DeviceModel::draft_extension() entries, and
+/// stops at the first that fails.
+template<typename Run>
+bool ForEachExtensionRun(const std::vector<std::uint32_t>& offsets,
+                         std::uint32_t groups, Run run) {
+  const std::size_t count = offsets.size() - 1;
+  for (std::size_t g = 0; g < count;) {
+    if ((groups >> g & 1U) == 0) {
+      ++g;
+      continue;
+    }
+    std::size_t end = g + 1;
+    while (end < count && (groups >> end & 1U) != 0)
+      ++end;
+    if (offsets[end] > offsets[g] &&
+        !run(offsets[g], offsets[end] - offsets[g]))
+      return false;
+    g = end;
+  }
+  return true;
 }
 
-bool Executor::ExtendDraftTable(Session& session,
+}  // namespace
+
+std::uint32_t Executor::DraftTableExtension(
+    const Session& session) const noexcept {
+  return session.mtp_.draft_extension;
+}
+
+bool Executor::ExtendDraftTable(Session& session, std::uint32_t groups,
                                 std::span<const std::uint32_t> covered,
                                 std::string* error_msg) const {
   const auto& extension = model_->draft_extension();
@@ -1823,8 +1851,7 @@ bool Executor::ExtendDraftTable(Session& session,
     AssignError(error_msg, "invalid draft table extension");
     return false;
   }
-  if (extension.count == 0 ||
-      session.mtp_.draft_table_rows == model_->draft_table_capacity())
+  if (groups == session.mtp_.draft_extension)
     return true;
   for (const auto slot : covered) {
     if (slot >= model_->draft_table_rows()) {
@@ -1839,13 +1866,22 @@ bool Executor::ExtendDraftTable(Session& session,
       return false;
   }
   // The rows stay shared (DraftTableLogits); the IDs remap the argmax.
-  if (!Check(
-          hipMemcpyAsync(session.mtp_.draft_ids + model_->draft_table_rows(),
-                         extension.ids, extension.count * sizeof(std::int32_t),
-                         hipMemcpyDeviceToDevice, stream_),
-          "draft table extension ids", error_msg))
+  std::uint32_t rows = model_->draft_table_rows();
+  if (!ForEachExtensionRun(
+          extension.offsets, groups,
+          [&](std::uint32_t first, std::uint32_t count) {
+            if (!Check(hipMemcpyAsync(session.mtp_.draft_ids + rows,
+                                      extension.ids + first,
+                                      count * sizeof(std::int32_t),
+                                      hipMemcpyDeviceToDevice, stream_),
+                       "draft table extension ids", error_msg))
+              return false;
+            rows += count;
+            return true;
+          }))
     return false;
-  session.mtp_.draft_table_rows = model_->draft_table_capacity();
+  session.mtp_.draft_table_rows = rows;
+  session.mtp_.draft_extension = groups;
   return true;
 }
 
@@ -1862,12 +1898,20 @@ bool Executor::DraftTableLogits(const Session& session, const float* x,
     return false;
   MaskDraftLogits(logits, session.mtp_.draft_ids, model_->draft_table_rows(),
                   stream_);
-  if (session.mtp_.draft_table_rows == model_->draft_table_rows())
-    return true;
-  DeviceTensor extension = model_->draft_source();
-  extension.data = model_->draft_extension().rows;
-  extension.rows = model_->draft_extension().count;
-  return Dense(extension, x, logits + model_->draft_table_rows(), 1, error_msg);
+  const auto& extension = model_->draft_extension();
+  float* out = logits + model_->draft_table_rows();
+  return ForEachExtensionRun(
+      extension.offsets, session.mtp_.draft_extension,
+      [&](std::uint32_t first, std::uint32_t count) {
+        DeviceTensor rows = model_->draft_source();
+        rows.data = extension.rows + std::size_t{first} * extension.row_bytes;
+        rows.type = extension.type;
+        rows.rows = count;
+        if (!Dense(rows, x, out, 1, error_msg))
+          return false;
+        out += count;
+        return true;
+      });
 }
 
 bool Executor::DraftLogits(const Session& session, const float* x,
@@ -6452,11 +6496,10 @@ bool Executor::MtpForward(Session& session,
                      n <= kVecBatch && pool <= graph_pool &&
                      pos + 1 >= session.VisionLayout().PrefixLength();
   // Captured graphs bake in the head; key on the one this draft reads and on
-  // the draft table's width.
+  // the draft table's extension groups (at most 16, bits 48-63).
   const bool subset = UseDraftSubset(session, output.draft_subset) &&
                       (output.token != nullptr || output.candidates != nullptr);
-  const bool extended =
-      subset && session.mtp_.draft_table_rows != model_->draft_table_rows();
+  const std::uint32_t extension = subset ? session.mtp_.draft_extension : 0;
   const std::uint64_t key =
       static_cast<std::uint64_t>(n) |
       (static_cast<std::uint64_t>(hidden_row < 0) << 32) |
@@ -6464,7 +6507,7 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.token != nullptr} << 41) |
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
-      (std::uint64_t{subset} << 46) | (std::uint64_t{extended} << 47);
+      (std::uint64_t{subset} << 46) | (std::uint64_t{extension} << 48);
   const auto body = [&] {
     return MtpBody(session, n, pos, output.token != nullptr,
                    output.candidates != nullptr, error_msg,

@@ -627,9 +627,14 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   // Rows are kSmall apart; each scores its own table's width.
   const std::size_t kSmall = prefix + widest_table;
   // The prefix projection lands in the buffer's tail, then moves to its rows.
+  // The buffer (AllocateBatch) holds max_logit_rows vocabulary rows per
+  // session, at least two with MTP: room for tables that hold every draft
+  // extension group, so a request keeps its head whatever shares the batch.
+  const std::size_t capacity = std::size_t{kBatchSessions} *
+                               std::min(kDecodeRows, options_.max_logit_rows) *
+                               vocab;
   if (subset_rows != 0 &&
-      subset_rows * (kSmall + prefix) + (n - subset_rows) * vocab >
-          kBatchSessions * vocab)
+      subset_rows * (kSmall + prefix) + (n - subset_rows) * vocab > capacity)
     subset_rows = 0;
   for (std::uint32_t i = 0, a = 0, b = subset_rows; i < n; ++i)
     slot[i] = subset_rows != 0 && UseDraftSubset(*items[i].session,
@@ -662,8 +667,8 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     if (!AnyActive(items))
       return true;
     if (subset_rows != 0) {
-      float* staged = batch_logits_ + kBatchSessions * vocab -
-                      std::size_t{subset_rows} * prefix;
+      float* staged =
+          batch_logits_ + capacity - std::size_t{subset_rows} * prefix;
       if (!DenseBatch(prefix_head, base.mixed, staged, subset_rows, error) ||
           !Check(
               hipMemcpy2DAsync(batch_logits_, kSmall * sizeof(float), staged,

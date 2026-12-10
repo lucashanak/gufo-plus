@@ -192,28 +192,30 @@ private:
   bool draft_subset_{false};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
-  /// MTP: the draft table's on-demand extension (draft_extension.hpp) by
-  /// token ID; kInExtension, plus kWidens for its trigger tokens.
-  static constexpr std::uint8_t kInExtension = 1;
-  static constexpr std::uint8_t kWidens = 2;
-  std::vector<std::uint8_t> draft_extension_;
-  /// DraftVocab's view of draft_extension_.
+  /// MTP: the draft table's on-demand extension groups (draft_extension.hpp)
+  /// by token ID: the bit of the group holding it, and the bits of the groups
+  /// it triggers.
+  std::vector<std::uint16_t> draft_extension_group_;
+  std::vector<std::uint16_t> draft_extension_widens_;
+  /// DraftVocab's view of the groups.
   struct DraftExtensionSet {
-    const std::vector<std::uint8_t>* flags;
-    [[nodiscard]] bool Contains(std::int32_t id) const noexcept {
-      return (Flags(id) & kInExtension) != 0;
+    const std::vector<std::uint16_t>* group;
+    const std::vector<std::uint16_t>* widens;
+    [[nodiscard]] std::uint32_t Group(std::int32_t id) const noexcept {
+      return At(*group, id);
     }
-    [[nodiscard]] bool Widens(std::int32_t id) const noexcept {
-      return (Flags(id) & kWidens) != 0;
+    [[nodiscard]] std::uint32_t Widens(std::int32_t id) const noexcept {
+      return At(*widens, id);
     }
-    [[nodiscard]] std::uint8_t Flags(std::int32_t id) const noexcept {
-      return id >= 0 && static_cast<std::size_t>(id) < flags->size()
-                 ? (*flags)[static_cast<std::size_t>(id)]
+    [[nodiscard]] static std::uint32_t At(
+        const std::vector<std::uint16_t>& bits, std::int32_t id) noexcept {
+      return id >= 0 && static_cast<std::size_t>(id) < bits.size()
+                 ? bits[static_cast<std::size_t>(id)]
                  : 0;
     }
   };
   [[nodiscard]] DraftExtensionSet draft_extension() const noexcept {
-    return {&draft_extension_};
+    return {&draft_extension_group_, &draft_extension_widens_};
   }
   /// Leading output rows the draft head scores (draft_vocab.hpp). 65,536
   /// measured no faster for MTP (74.3 against 75.4 tok/s on the bench text).

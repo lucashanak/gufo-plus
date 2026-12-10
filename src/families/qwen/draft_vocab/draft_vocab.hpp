@@ -60,17 +60,21 @@ inline constexpr std::size_t kDraftVocabWindow = 32;
 /// head. Everything is a function of the request's own token history, so
 /// batched, isolated and restored sessions draft the same way.
 ///
-/// A model may also give the table an on-demand extension: a fixed token set
-/// (`Extension::Contains`) the table takes in whole once the request commits
-/// one of its trigger tokens (`Extension::Widens`). From that token on the
-/// extension counts as common and extended() is true; requests that never
-/// commit a trigger keep the table they had without it.
+/// A model may also give the table on-demand extensions: up to
+/// kDraftExtensionGroups disjoint token groups, each of which the table takes
+/// in whole once the request commits one of that group's trigger tokens.
+/// `Extension::Group(id)` is the bit of the group holding `id` (0 for none);
+/// `Extension::Widens(id)` is the bits of the groups `id` triggers. From its
+/// trigger on a group counts as common and its bit is set in extended();
+/// requests that never commit a trigger keep the table they had without it.
+inline constexpr std::uint32_t kDraftExtensionGroups = 16;
+
 struct NoDraftExtension {
-  [[nodiscard]] constexpr bool Contains(std::int32_t) const noexcept {
-    return false;
+  [[nodiscard]] constexpr std::uint32_t Group(std::int32_t) const noexcept {
+    return 0;
   }
-  [[nodiscard]] constexpr bool Widens(std::int32_t) const noexcept {
-    return false;
+  [[nodiscard]] constexpr std::uint32_t Widens(std::int32_t) const noexcept {
+    return 0;
   }
 };
 
@@ -85,7 +89,7 @@ public:
     scanned_ = 0;
     last_miss_.reset();
     prior_miss_.reset();
-    extended_ = false;
+    extended_ = 0;
   }
 
   /// Takes in `committed[scanned()..]`. Appends the newly tabled tokens to
@@ -96,15 +100,14 @@ public:
     CatchUp(committed, common, NoDraftExtension{}, added);
   }
 
-  /// CatchUp with an on-demand extension (see the class comment).
+  /// CatchUp with on-demand extensions (see the class comment).
   template<typename Common, typename Extension>
   void CatchUp(std::span<const std::int32_t> committed, Common common,
                const Extension& extension, std::vector<std::int32_t>* added) {
     for (; scanned_ < committed.size(); ++scanned_) {
       const std::int32_t id = committed[scanned_];
-      if (!extended_ && extension.Widens(id))
-        extended_ = true;
-      if (common(id) || (extended_ && extension.Contains(id)) || Known(id))
+      extended_ |= extension.Widens(id);
+      if (common(id) || (extension.Group(id) & extended_) != 0 || Known(id))
         continue;
       prior_miss_ = last_miss_;
       last_miss_ = scanned_;
@@ -126,11 +129,11 @@ public:
     return Fits(anchor, common, NoDraftExtension{});
   }
 
-  /// Fits with an on-demand extension (see the class comment).
+  /// Fits with on-demand extensions (see the class comment).
   template<typename Common, typename Extension>
   [[nodiscard]] bool Fits(std::int32_t anchor, Common common,
                           const Extension& extension) const {
-    return (common(anchor) || (extended_ && extension.Contains(anchor)) ||
+    return (common(anchor) || (extension.Group(anchor) & extended_) != 0 ||
             Known(anchor)) &&
            Quiet();
   }
@@ -141,8 +144,8 @@ public:
   }
 
   [[nodiscard]] std::size_t scanned() const noexcept { return scanned_; }
-  /// Whether the scanned tokens included an extension trigger.
-  [[nodiscard]] bool extended() const noexcept { return extended_; }
+  /// The extension groups the scanned tokens triggered, one bit each.
+  [[nodiscard]] std::uint32_t extended() const noexcept { return extended_; }
   /// Tabled rare tokens, in table order.
   [[nodiscard]] std::span<const std::int32_t> rare() const noexcept {
     return rare_;
@@ -160,7 +163,7 @@ private:
   std::size_t scanned_{0};
   std::optional<std::size_t> last_miss_;
   std::optional<std::size_t> prior_miss_;  ///< the miss before last_miss_
-  bool extended_{false};
+  std::uint32_t extended_{0};
 };
 
 }  // namespace gufo::speculative

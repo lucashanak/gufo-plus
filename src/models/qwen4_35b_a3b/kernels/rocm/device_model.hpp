@@ -155,18 +155,23 @@ public:
   std::uint32_t draft_table_rows() const noexcept {
     return speculative::kDraftVocabExtraRows;
   }
-  /// The on-demand extension of the draft table (draft_extension.hpp): its
-  /// token IDs and their draft_source() rows, contiguous on the device and
-  /// shared by every extended table.
+  /// The on-demand extension groups of the draft table
+  /// (ModelTraits::DraftExtension): their token IDs and draft_source() rows,
+  /// contiguous on the device in group order and shared by every extended
+  /// table. Group g is entries [offsets[g], offsets[g + 1]). The rows have
+  /// `type`: Q4_K for a Q8_0 head, as draft_output(), else the head's.
   struct DraftExtensionRows {
     std::uint8_t* rows{nullptr};
     const std::int32_t* ids{nullptr};
     std::uint32_t count{0};
+    std::vector<std::uint32_t> offsets{0};
+    core::GgmlType type{};
+    std::size_t row_bytes{0};
   };
   const DraftExtensionRows& draft_extension() const noexcept {
     return draft_extension_;
   }
-  /// Rows an extended draft table scores.
+  /// Rows a draft table with every extension group scores.
   std::uint32_t draft_table_capacity() const noexcept {
     return draft_table_rows() + draft_extension_.count;
   }
@@ -186,16 +191,16 @@ public:
   [[nodiscard]] bool UseDraftSource(const DeviceTensor& head,
                                     std::string* error_msg);
   /// Drafts score output() rows [0, prefix_rows) plus a per-session table
-  /// that starts with `specials` and may take `extension` on demand. The rows
+  /// that starts with `specials` and may take each of the disjoint
+  /// `extension` groups on demand. The rows
   /// of a Q8_0 head are requantized to Q4_K once, here; the table keeps the
   /// head's format. Draft proposals only steer speculation: the target still
   /// verifies every token, so greedy text is unchanged. Sampled text can
   /// differ: a smaller head changes acceptance, and so the later random
   /// draws.
-  [[nodiscard]] bool SetDraftVocab(std::uint32_t prefix_rows,
-                                   std::vector<std::int32_t> specials,
-                                   std::vector<std::int32_t> extension,
-                                   std::string* error_msg);
+  [[nodiscard]] bool SetDraftVocab(
+      std::uint32_t prefix_rows, std::vector<std::int32_t> specials,
+      std::vector<std::vector<std::int32_t>> extension, std::string* error_msg);
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
