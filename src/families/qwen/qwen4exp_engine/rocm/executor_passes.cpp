@@ -1,3 +1,5 @@
+#include <chrono>
+
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
@@ -8,7 +10,7 @@ namespace gufo::models::qwen4exp::rocm {
 
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
-                   bool synchronize) const {
+                   bool synchronize, bool relaxed) const {
   if (!allow_decode_graphs_)
     graph = false;
   // Every pass (and so every capture) ends with its weight prefetches joined.
@@ -101,8 +103,58 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     }
     session.warmed_.insert(key);
   }
+  if (synchronize && relaxed && !graph)
+    return Check(hipEventRecord(pass_done_, stream_), "pass event",
+                 error_msg) &&
+           WaitAsleep(pass_done_, "forward", error_msg);
   return !synchronize ||
          Check(hipStreamSynchronize(stream_), "forward", error_msg);
+}
+
+namespace {
+
+void NotifyHost(void* data) {
+  auto* wake = static_cast<HostWake*>(data);
+  {
+    const std::lock_guard lock(wake->mutex);
+    ++wake->done;
+  }
+  wake->ready.notify_one();
+}
+
+}  // namespace
+
+bool Executor::WaitAsleep(hipEvent_t event, const char* what,
+                          std::string* error_msg) const {
+  hipError_t status = hipEventQuery(event);
+  if (status != hipErrorNotReady)
+    return Check(status, what, error_msg);
+  // HIP's event and stream waits spin a core unless the whole device runs
+  // in blocking-sync mode, and its marker signals raise no interrupt. A host
+  // function behind the event on a separate stream completes on the
+  // runtime's interrupt-driven callback thread; the work stream never waits
+  // for it. Only this executor's thread queues host functions: a ticket
+  // counts the ones actually queued, so a failed launch leaves no wait.
+  const std::uint64_t ticket = wake_.armed + 1;
+  if (!Check(hipStreamWaitEvent(notify_stream_, event, 0), what, error_msg) ||
+      !Check(hipLaunchHostFunc(notify_stream_, NotifyHost, &wake_), what,
+             error_msg)) {
+    return false;
+  }
+  wake_.armed = ticket;
+  std::unique_lock lock(wake_.mutex);
+  while (wake_.done < ticket) {
+    // A faulted device never runs the host function: look every second.
+    if (wake_.ready.wait_for(lock, std::chrono::seconds(1)) ==
+        std::cv_status::timeout) {
+      lock.unlock();
+      status = hipEventQuery(event);
+      if (status != hipErrorNotReady && status != hipSuccess)
+        return Check(status, what, error_msg);
+      lock.lock();
+    }
+  }
+  return true;
 }
 
 bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
@@ -335,7 +387,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (graph && ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
-  if (!Run(session, key, graph, body, error_msg)) {
+  // Long eager passes wait for the GPU asleep; meanwhile EnsureKv's
+  // map-ahead backs the next pass's K/V rows on the page pool's thread.
+  if (!Run(session, key, graph, body, error_msg, true, n >= kRelaxedWaitRows)) {
     return false;
   }
   if (chain) {
@@ -2209,7 +2263,7 @@ bool Executor::MtpForward(Session& session,
                    graph ? graph_pool : pool, hidden_source, output.trace,
                    output.kv_only, subset);
   };
-  if (!Run(session, key, graph, body, error_msg)) {
+  if (!Run(session, key, graph, body, error_msg, true, n >= kRelaxedWaitRows)) {
     return false;
   }
   if (output.token != nullptr) {

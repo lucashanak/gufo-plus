@@ -100,6 +100,11 @@ inline WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 inline constexpr std::uint32_t kVecBatch = 8;
+// Eager passes of at least this many rows wait for the GPU in WaitAsleep:
+// HIP's waits spin a core, which takes package power from the GPU. Each
+// asleep wait pays an interrupt wake-up, so shorter passes keep spinning:
+// at 2,048 rows Qwen4's prefill lost 2% asleep, at 16,384 it gained 1%.
+inline constexpr std::uint32_t kRelaxedWaitRows = 8192;
 /// Rows of one draft head projection: a batch drafts at most eight sessions.
 inline constexpr std::uint32_t kDraftHeadRows = 8;
 // Keep prompt arithmetic independent of chunk width: every prefill pass, even

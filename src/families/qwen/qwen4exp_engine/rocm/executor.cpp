@@ -607,8 +607,13 @@ Executor::~Executor() {
   if (blas_ != nullptr) {
     (void)hipblasDestroy(blas_);
   }
-  if (counts_ready_ != nullptr) {
-    (void)hipEventDestroy(counts_ready_);
+  if (notify_stream_ != nullptr) {
+    (void)hipStreamSynchronize(notify_stream_);
+    (void)hipStreamDestroy(notify_stream_);
+  }
+  for (hipEvent_t event : {counts_ready_, pass_done_}) {
+    if (event != nullptr)
+      (void)hipEventDestroy(event);
   }
   for (hipEvent_t event :
        {side_start_, side_done_, prefetch_fork_, prefetch_done_}) {
@@ -685,6 +690,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
              "expert counts event", error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->pass_done_, hipEventDisableTiming),
+             "pass event", error_msg) ||
+      !Check(hipStreamCreateWithFlags(&e->notify_stream_, hipStreamNonBlocking),
+             "notify stream", error_msg) ||
       !Check(hipStreamCreate(&e->side_stream_), "side stream", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
              "side stream fork event", error_msg) ||
