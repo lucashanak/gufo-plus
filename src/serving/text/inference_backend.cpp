@@ -11,6 +11,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,6 +58,21 @@ std::optional<ResolvedReasoningBudget> ResolveReasoningBudget(
       static_cast<std::size_t>(static_cast<double>(defaults.budget_fraction) *
                                static_cast<double>(max_tokens)),
       true};
+}
+
+/// A request's `speculative` choice must be one the runner offers: a server
+/// without per-request drafters keeps rejecting the field.
+[[maybe_unused]] void CheckRequestDrafter(const ChatRequest& request,
+                                          const TextModelRunner& runner) {
+  if (request.speculative.empty())
+    return;
+  const auto offered = runner.Descriptor().capabilities.request_drafters;
+  if (std::ranges::find(offered, request.speculative) == offered.end())
+    throw std::invalid_argument(
+        offered.empty() ? std::string("request field 'speculative' is not "
+                                      "supported by this model")
+                        : "this server does not offer speculative '" +
+                              request.speculative + "'");
 }
 
 }  // namespace
@@ -657,6 +673,7 @@ InferenceBackend::Result InferenceBackend::chat(
   if (state == nullptr) {
     return {};
   }
+  CheckRequestDrafter(request, state->scheduler->runner());
   auto effective_sampling = sampling_config;
   auto constrained = ConstrainChatRequest(request, state->scheduler->runner(),
                                           &effective_sampling);
@@ -746,6 +763,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
         request, max_tokens, sampling_config, is_cancelled, stream_output);
   }
 
+  CheckRequestDrafter(request, state->scheduler->runner());
   auto effective_sampling = sampling_config;
   std::optional<sampling::JsonConstraint::ToolFormat> tool_format;
   std::string tool_dialect;

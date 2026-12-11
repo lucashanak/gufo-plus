@@ -255,7 +255,11 @@ struct Decoder {
         if (const auto error = ParseSamplingConfig(
                 *found,
                 environment.sampling_defaults.Resolve(Thinking(argument)),
-                &parsed))
+                &parsed, true))
+          return Reject(
+              ChatRejection(400, error->message, error->code.c_str()));
+        if (const auto error =
+                ParseSpeculativeChoice(*found, &pending.chat.speculative))
           return Reject(
               ChatRejection(400, error->message, error->code.c_str()));
         pending.sampling = parsed;
@@ -278,6 +282,10 @@ struct Decoder {
                 environment.compatibility(api, *found, Thinking(argument),
                                           &max_tokens, &pending.sampling))
           return Reject(std::move(*error));
+        if (const auto error =
+                ParseSpeculativeChoice(*found, &pending.chat.speculative))
+          return Reject(ChatRejection(400, UpToNul(error->message),
+                                      error->code.c_str()));
         pending.max_tokens = max_tokens;
         if (api == ChatApi::kResponses) {
           if (const auto error =

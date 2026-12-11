@@ -231,6 +231,10 @@ struct TextRunnerCapabilities {
   /// may then return several tokens per step, for example grammar-forced
   /// tokens verified in one pass. Its other requests keep one-token steps.
   bool constrained_multi_token_decode{false};
+  /// The drafters a request may choose with its `speculative` field (for
+  /// example "mtp" and "dflash2"). Empty: the runner takes no per-request
+  /// choice, and the host rejects the field.
+  std::vector<std::string> request_drafters{};
 };
 
 struct TextRunnerDescriptor {
@@ -570,6 +574,9 @@ struct ChatRequest {
   std::vector<std::string> stop_sequences;
   std::shared_ptr<const sampling::JsonConstraint> response_format;
   std::string response_format_description;
+  /// The drafter the request chose (request field `speculative`), one of the
+  /// runner's `request_drafters`; empty takes the server's own.
+  std::string speculative;
 };
 
 class TextModelRunner {
@@ -882,6 +889,9 @@ struct TextSpeculativeConfig {
   /// The provider's draft policy (see `TextSpeculativeDefaults`); empty when
   /// the backend has no policy.
   std::string draft_policy{};
+  /// With the MTP backend: a DFlash2 drafter loaded beside it, which a
+  /// request may choose instead (`"speculative": "dflash2"`). Empty: none.
+  std::string request_dflash_model_path{};
 };
 
 struct TextDiskCacheConfig {

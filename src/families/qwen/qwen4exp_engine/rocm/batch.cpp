@@ -1293,7 +1293,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error))
         return false;
-      if (dflash2())
+      if (std::ranges::any_of(items, [&](const BatchItem& item) {
+            return CapturesDflash(*item.session);
+          }))
         CaptureDflash(il, base.res, base.mixed, rows, false, {});
       if (l.linear) {
         if ((!l.ssm_in.empty()
