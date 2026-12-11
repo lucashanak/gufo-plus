@@ -2,7 +2,7 @@
 
 A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`, 128 GiB). It tracks upstream and carries work that has not been merged there yet; finished pieces are sent upstream as pull requests.
 
-**Current branch: [`fork/v038`](https://github.com/lucashanak/gufo-plus/tree/fork/v038)**, which is upstream `main` after v0.38.1 (db0e5e13) plus the changes below. It is the build that runs in production here.
+**Current branch: [`fork/v041`](https://github.com/lucashanak/gufo-plus/tree/fork/v041)**, which is upstream `main` after v0.41.0 (4d83997a) plus the changes below. It is the build that runs in production here.
 
 ## What this fork adds
 
@@ -10,13 +10,19 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
   - Qwen3.8 Flash-Next gives the same tokens regardless of batch size, how a prompt is split into prefill passes, position, context length or timing.
   - ROCm 10.1's new offload driver re-optimizes device code with full LTO, which reorders fast-math arithmetic. This fork builds HIP with `--no-offload-new-driver` and pins a few kernels, so ROCm 10.1 output is byte-identical to ROCm 7.2.
   - Every upstream merge is gated on byte-identical greedy output across all production models.
+  - Qwen4-35B-A3B is the exception: it runs on upstream's shared `qwen4exp` engine, built with the new offload driver, and matches upstream `main` byte for byte.
 - **Flash-Next expert formats.** Decode handles 18 expert formats found in llama.cpp and Unsloth mixes (IQ1–IQ4, IQ4_NL, Q2_K–Q6_K, Q4_0/Q4_1/Q5_0/Q5_1, Q8_0), with WMMA prefill for the common ones.
 - **Flash-Next speed.**
   - Long prompt-lookup copies are verified 64 rows wide and extended by derived lookup, which speeds up code rewrites severalfold over plain decode.
   - The draft head reads a vocabulary subset, and the IQ4_XS HC path is fused.
   - Prefill waits sleep instead of spinning a CPU core. On Strix Halo a busy core takes package power from the GPU, which matters at a power limit.
 - **8-bit K/V rows.** Flash-Next and Qwen3.8-27B store K/V in 8 bits with an F16 scale per 16 values, inside upstream's growing K/V regions. 27B verifies drafts through shared-row 8-bit attention (+8 % decode at 39K context).
-- **Page pool that leaves the page cache alone.** State page reclaim pauses while the evicted page cache is being read back (upstream PR #1363).
+- **Flash-Next on its own engine.** Upstream runs Flash-Next and Qwen4 on one shared `qwen4exp` engine. This fork keeps Flash-Next on its previous engine until the shared one gives the same bytes.
+- **Qwen4-35B-A3B speed** (on upstream's shared engine).
+  - Prompt-lookup drafts are copied from tool results while the model writes them.
+  - The small MTP head drafts in every batch, and PLE rows of MTP chains are prefetched while they are drafted.
+  - Copies keep the widest width that shared session state allows.
+  - Prompt passes of 8,192 rows or more are waited for asleep.
 - **Fine-tuned MTP head for Swift 1.5.** Swift ships the base model's MTP head. A head trained on Swift's own outputs raises draft acceptance by 4–6 points (+3–5 % decode), with byte-identical outputs.
 - **Qwen3.6-35B-A3B / Ornith 1.5 35B** (extension `qwen36_35b_a3b`).
   - Native MTP, history drafting and DFlash2 next to MTP.
@@ -36,8 +42,11 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
 | Ornith 1.5 35B Q6dense | 90.6 | 951 s | 125,223 |
 | Qwen3.8 Flash-Next, v3 recipe | 95.3 | 1,361 s | 133,578 |
 | Halogen (closed source), same machine | 95.3 | 1,789 s | 136,589 |
+| Qwen4-35B-A3B UD-Q4_K_XL ¹ | 95.3 | 559 s | 68,466 |
 
-The scores use the suite's original answer keys. `fork/v038` produces byte-identical outputs to these runs.
+The first four scores use the suite's original answer keys. `fork/v041` produces byte-identical outputs to the Flash-Next and Ornith runs.
+
+¹ Scored with the corrected keys (148 questions), on `fork/v041`. The same model scored 96.6 on `fork/v040`. The difference is greedy output that changed with upstream's numerics (#1674, #1712, #1754); the per-question changes look like trajectory noise.
 
 ## Upstream status
 
@@ -64,7 +73,14 @@ The scores use the suite's original answer keys. `fork/v038` produces byte-ident
 | [#1438](https://github.com/gufo-org/gufo/pull/1438) | Over-long Messages prompts answered in Anthropic's prompt-too-long wording | merged, v0.38.0 |
 | [#1440](https://github.com/gufo-org/gufo/pull/1440) | Tool call marker banned under `tool_choice` none | merged, v0.38.0 |
 | [#1439](https://github.com/gufo-org/gufo/pull/1439) | `response_format` with a root `anyOf` of objects; typeless `const`/`enum` | merged, after v0.38.1 |
-| [#1363](https://github.com/gufo-org/gufo/pull/1363) | State page reclaim braked by page-cache refaults | open |
+| [#1694](https://github.com/gufo-org/gufo/pull/1694) | Qwen4 mixed MTP head batches projected by the head each row chose | merged, v0.41.0 |
+| [#1695](https://github.com/gufo-org/gufo/pull/1695) | Qwen4 skips verifying a weak final proposal when decoding alone | merged, v0.41.0 |
+| [#1696](https://github.com/gufo-org/gufo/pull/1696) | Qwen4 Q6_K head reads two rows per wave | merged, v0.41.0 |
+| [#1697](https://github.com/gufo-org/gufo/pull/1697) | Qwen4 Q5_K expert batches over eight rows through split kernels | merged, v0.41.0 |
+| [#1363](https://github.com/gufo-org/gufo/pull/1363) | State page reclaim braked by page-cache refaults | merged, after v0.41.0 |
+| [#1861](https://github.com/gufo-org/gufo/pull/1861) | Shortest remaining prompt prefilled first, with aging | merged, after v0.41.0 |
+| [#1872](https://github.com/gufo-org/gufo/pull/1872) | Qwen4 MTP draft table extended by the scripts a request writes | merged, after v0.41.0; replaced #1698 and #1862 |
+| [#1871](https://github.com/gufo-org/gufo/issues/1871) (issue) | Seeded sampled Qwen4 requests price MTP drafts at the configured `--sessions` row | open |
 | [#1437](https://github.com/gufo-org/gufo/pull/1437) | GPU TLB flush after every remap settle | closed; upstream's [#1429](https://github.com/gufo-org/gufo/pull/1429) (v0.38.0) fixes the same fault |
 | [#893](https://github.com/gufo-org/gufo/pull/893) | 8-bit growing K/V | closed; growth is upstream (#1251, #1258), 8-bit rows stay here |
 | [#878](https://github.com/gufo-org/gufo/pull/878) | `--reasoning-budget-fraction` | closed (`--reasoning-budget` covers it upstream); kept here |
