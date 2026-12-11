@@ -387,7 +387,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
                             (std::uint64_t{chain} << 36) |
-                            (std::uint64_t{fused_steer} << 37);
+                            (std::uint64_t{fused_steer} << 37) |
+                            // A DFlash2 session beside MTP ones captures
+                            // features and drops the target hidden rows.
+                            (std::uint64_t{dual_drafters() &&
+                                           session.dflash_enabled_}
+                             << 38);
   if (fused_steer &&
       session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
     for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
@@ -755,11 +760,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  embeddings_ready, checkpoints)) {
       return false;
     }
-    if (!MixerInput(l, il, n, normed, error_msg))
+    if (!MixerInput(l, il, n, normed, CapturesDflash(session), error_msg))
       return false;
     // The mixer settled the residual (a decode pass's last combine runs in
     // it) and wrote this layer's mixed read: the drafter's features.
-    if (dflash2())
+    if (CapturesDflash(session))
       CaptureDflash(il, s_.res, s_.mixed, n, prefill_phase, checkpoints);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
@@ -985,14 +990,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
 }
 
 bool Executor::MixerInput(const DeviceLayer& l, std::uint32_t il,
-                          std::uint32_t rows, bool normed,
+                          std::uint32_t rows, bool normed, bool captures_dflash,
                           std::string* error_msg) const {
   // Both stacked SSM projections consume the same F16 input. Avoid writing
   // unused F32/Q8 copies when the wide mixer can supply that input directly.
   // A layer whose mixed read is a drafter feature keeps its F32 copy.
   const bool half_only =
       WideProjections(rows) && rows <= options_.max_batch && l.linear &&
-      !(options_.dflash2_mixed && DflashLayer(il)) &&
+      !(options_.dflash2_mixed && DflashLayer(il) && captures_dflash) &&
       DenseF16Route(l.ssm_in, rows) &&
       l.ssm_alpha_beta.type == GgmlType::kF16 &&
       l.ssm_alpha_beta.cols == l.ssm_in.cols && !HasMixerInputLora(l);
