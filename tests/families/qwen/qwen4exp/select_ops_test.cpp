@@ -2,7 +2,6 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -127,6 +126,28 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
   if (Download(d_mask, mask.size()) != mask) {
     throw std::runtime_error("selection replay changed the mask");
   }
+  // An eager launch scores 32-query tiles against shared key panels; every
+  // score must equal the per-row kernel's bit for bit.
+  q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, kHeads,
+                  kDim, kRatio, kBudget, mask_words, max_blocks, nullptr,
+                  (start_pos + n_tokens) / kRatio);
+  {
+    const auto tiled =
+        Download(d_scores, static_cast<std::size_t>(n_tokens) * max_blocks);
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+      const std::uint32_t complete = (start_pos + t + 1) / kRatio;
+      if (complete <= kBudget)
+        continue;
+      for (std::uint32_t b = 0; b < std::min(complete, max_blocks); ++b) {
+        const auto i = static_cast<std::size_t>(t) * max_blocks + b;
+        if (std::memcmp(&tiled[i], &scores[i], sizeof(float)) != 0)
+          throw std::runtime_error("tiled scores differ from per-row scores");
+      }
+    }
+  }
+  if (Download(d_mask, mask.size()) != mask) {
+    throw std::runtime_error("tiled selection changed the mask");
+  }
   // Reusing bounded score scratch must retain absolute query positions and
   // causal masks, including a ragged chunk and a different padded stride.
   constexpr std::uint32_t chunk = 31;
@@ -169,30 +190,20 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
       if (sample_scores && b % 1024 != 0 && b + 1 != complete)
         continue;
       double total = 0.0;
-      float rounded_total = 0.0F;
       for (std::uint32_t h = 0; h < kHeads; ++h) {
         double dot = 0.0;
-        std::array<float, 32> partial{};
         for (std::uint32_t i = 0; i < kDim; ++i) {
           const auto query =
               qv[(static_cast<std::size_t>(t) * kHeads + h) * kDim + i];
           const auto key =
               __half2float(blocks_half[static_cast<std::size_t>(b) * kDim + i]);
           dot += static_cast<double>(query) * key;
-          partial[i % 32] = std::fma(query, key, partial[i % 32]);
         }
         total += std::max(dot, 0.0);
-        for (unsigned delta = 16; delta; delta >>= 1)
-          for (unsigned lane = 0; lane < delta; ++lane)
-            partial[lane] += partial[lane + delta];
-        rounded_total += std::max(partial[0], 0.0F);
       }
       const float got = scores[static_cast<std::size_t>(t) * max_blocks + b];
-      // A loose numerical tolerance cannot detect exchanges at the top-k
-      // boundary. Keep the established F32 reduction as well as the FP64
-      // formula check below when changing kernel layout.
-      if (got != rounded_total)
-        throw std::runtime_error("selector changed the F32 reduction");
+      // The WMMA scorer sums in its own order; its split F16 queries keep
+      // about 22 bits, so the FP64 formula bounds the error.
       const double err = std::abs(total - got) / std::max(1.0, total);
       worst_score = std::max(worst_score, err);
     }

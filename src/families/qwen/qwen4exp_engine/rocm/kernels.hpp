@@ -671,8 +671,9 @@ void RerotateKeys(const __half* source, __half* destination,
 /// complete block below its own tail, keeps the `budget` highest, and
 /// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block
 /// b visible). Every block is visible when the count fits the budget.
-/// Queries retain F32 precision; pooled cache keys are F16. Scores
-/// still accumulate in FP32. `scores` holds n_tokens * max_blocks floats;
+/// Pooled cache keys are F16; queries enter F16 WMMA as a high part and a
+/// scaled low part (about 22 bits), and scores accumulate in FP32. A score
+/// is the same in every launch shape (eager tile, graph row, batch row). `scores` holds n_tokens * max_blocks floats;
 /// blocks past max_blocks are neither scored nor selected, whatever the
 /// device position (`mask_words` * 32 must cover max_blocks).
 /// `live_blocks`, when nonzero, bounds the complete blocks of the last
