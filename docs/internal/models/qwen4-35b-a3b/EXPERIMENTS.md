@@ -1,9 +1,11 @@
 # Qwen4 35B-A3B experiments
 
-As of December 9, 2026.
+As of December 11, 2026.
 
 | Change | Outcome |
 | --- | --- |
+| Batched decode timeline at eight users (8 × 3K-token prompts, 512 tokens, greedy; prod build with a per-cycle host trace), December 11 | Measurement: a cycle averages 98.4 ms, of which the main verification pass takes 88.1 ms (89.5 %; the GPU is busy 93 % of it over 2,546 kernels, about 31 ms + 2.5 ms per verified row). Catch-up, draft heads and bodies, and the finish loop take about 10 ms, 3–4 ms of it host-only, so moving the whole MTP cycle onto the device can gain at most about 4 %. Steady 8-wide decode is 197–207 tok/s at 3K depth and 220 tok/s at short depth; 22–25 % of the eight-user window is spent prefilling prompts one at a time. |
+| `--context 73728` instead of 262144 at eight sessions, December 11 | No effect: 3K-prompt C8 agg_wall 126–136 tok/s with either, short-prompt C8 169–186, steady 8-wide decode equal; greedy hashes identical. |
 | DFlash2 sampled prior measured at the default sampling (temperature 1, top-k 20, top-p 0.95), December 9 | **Retained**: the former prior, measured at temperature 0.7 and top-p 0.8, said 0.34 where 0.50–0.72 of drafts are kept and 0.79 in the last bin (91% kept), so sampled widths stayed too short. 12 evaluation prompts × 3 seeds × 768 tokens, alternating builds: C1 decode 101.3 → 109.3 tok/s (+7.9%, 32 of 36 requests faster), C4 173.7 → 174.5 tok/s. Greedy is unchanged: only sampled widths read this prior. |
 | DFlash2 sampled proposals at half the request's temperature | Rejected: exact, and +6.8% on Qwen4, but only because sharper proposals hid the miscalibrated prior; Flash-Next −4.0%. With the prior fixed, it brings nothing. Identical-row replay: +1.0% expected tokens per cycle. |
 | Loom's Gumbel-coupled MTP proposals (loom-skills#2220) | Rejected: Gufo verifies sampled drafts by rejection sampling, already the maximal coupling. Identical-row replay of 2,342 MTP cycles: −0.6% to −1.3% tokens per cycle at alpha 0.4–1.2; tempering or retruncating the MTP proposal ±0.1%; two drafts at the first position +2.0% for one more verify row. |
