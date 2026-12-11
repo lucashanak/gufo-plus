@@ -2,7 +2,7 @@
 
 A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`, 128 GiB). It tracks upstream and carries work that has not been merged there yet; finished pieces are sent upstream as pull requests.
 
-**Current branch: [`fork/v041`](https://github.com/lucashanak/gufo-plus/tree/fork/v041)**, which is upstream `main` after v0.41.0 (4d83997a) plus the changes below. It is the build that runs in production here.
+**Current branch: [`fork/v041-drafter`](https://github.com/lucashanak/gufo-plus/tree/fork/v041-drafter)**, which is upstream `main` after v0.41.0 (4d83997a) plus the changes below. It is the build that runs in production here.
 
 ## What this fork adds
 
@@ -23,6 +23,7 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
   - The small MTP head drafts in every batch, and PLE rows of MTP chains are prefetched while they are drafted.
   - Copies keep the widest width that shared session state allows.
   - Prompt passes of 8,192 rows or more are waited for asleep.
+  - **Drafter per request.** Started with `--speculative mtp --dflash-model PATH`, the server loads DFlash2 beside MTP (about +0.5 GB). A chat, Messages or Responses request may send `"speculative": "mtp"` or `"dflash2"`; without the field it drafts with MTP, byte-identical to an MTP-only server. The drafter is part of the prompt cache identity, so cached prefixes and RAM snapshots never cross drafters. Mixed batches work. On replayed coding-agent traffic (sampled, thinking on, tools) DFlash2 decodes 13 % faster single-stream and 8 % faster at 4 parallel requests. Chat traffic stays on MTP, which is better for Czech.
 - **Fine-tuned MTP head for Swift 1.5.** Swift ships the base model's MTP head. A head trained on Swift's own outputs raises draft acceptance by 4–6 points (+3–5 % decode), with byte-identical outputs.
 - **Qwen3.6-35B-A3B / Ornith 1.5 35B** (extension `qwen36_35b_a3b`).
   - Native MTP, history drafting and DFlash2 next to MTP.
@@ -44,7 +45,7 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
 | Halogen (closed source), same machine | 95.3 | 1,789 s | 136,589 |
 | Qwen4-35B-A3B UD-Q4_K_XL ¹ | 95.3 | 559 s | 68,466 |
 
-The first four scores use the suite's original answer keys. `fork/v041` produces byte-identical outputs to the Flash-Next and Ornith runs.
+The first four scores use the suite's original answer keys. `fork/v041-drafter` produces byte-identical outputs to the Flash-Next and Ornith runs.
 
 ¹ Scored with the corrected keys (148 questions), on `fork/v041`. The same model scored 96.6 on `fork/v040`. The difference is greedy output that changed with upstream's numerics (#1674, #1712, #1754); the per-question changes look like trajectory noise.
 
