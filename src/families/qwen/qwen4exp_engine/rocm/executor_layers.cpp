@@ -1,6 +1,8 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
+#include <cstdlib>
+
 namespace gufo::models::qwen4exp::rocm {
 
 // Executor's per-layer operators: projections, expert routing, the
@@ -986,6 +988,16 @@ void Executor::FinishPrefetch() const {
   }
 }
 
+namespace {
+bool PleDeviceCopy() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_Q4_NO_PLE_DEVICE_COPY");
+    return v == nullptr || v[0] != '1';
+  }();
+  return on;
+}
+}  // namespace
+
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, bool speculative, std::string* error_msg,
                    bool embeddings_ready,
@@ -1008,8 +1020,21 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
   }
   const std::uint32_t hc_dim = c.HcDim();
   if (!projected) {
+    // A decode pass projects from a device copy of the host-coherent
+    // embedding rows (PleProjectRows): the same floats, cached.
+    const float* emb_rows = s_.ple_emb;
+    if (!prefill_phase && ple_emb_dev_ != nullptr && n <= kRouteRows &&
+        PleDeviceCopy()) {
+      if (!Check(hipMemcpyAsync(ple_emb_dev_, s_.ple_emb,
+                                std::size_t{n} * c.PleEmbeddingDim() *
+                                    sizeof(float),
+                                hipMemcpyDeviceToDevice, stream_),
+                 error_msg))
+        return false;
+      emb_rows = ple_emb_dev_;
+    }
     Q8Input emb;
-    if (!Quantize(s_.ple_emb, n, c.PleEmbeddingDim(), &emb, error_msg) ||
+    if (!Quantize(emb_rows, n, c.PleEmbeddingDim(), &emb, error_msg) ||
         !Dense(l.ple_key, emb, s_.ple_key, error_msg) ||
         !Dense(l.ple_value, emb, s_.ple_value, error_msg)) {
       return false;
