@@ -47,11 +47,11 @@ int qwen4exp_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8, float* out
 int qwen4exp_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);
 
-// The Q6_K output head on int8 WMMA, 1–64 caller-quantized rows in one
+// The Q6_K output head on int8 WMMA, 1–32 caller-quantized rows in one
 // weight pass; every row gets its one-row logits at any width.
 int qwen4exp_mmq_q6_K_head_wmma_preq(const void* W, const void* X_q8, float* out,
                                      int M, int N, int K, hipStream_t stream);
-// Rows per qwen4exp_mmq_q6_K_head_wmma_preq launch (64).
+// Rows per qwen4exp_mmq_q6_K_head_wmma_preq launch (32).
 int qwen4exp_mmq_q6_K_head_rows(void);
 
 // One caller-quantized row of the Q4_K draft head through its two-bit

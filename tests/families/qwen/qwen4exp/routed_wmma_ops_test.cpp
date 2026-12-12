@@ -1146,11 +1146,11 @@ void CheckQ6KHeadWidths() {
     (void)hipFree(p);
 }
 
-/// The WMMA Q6_K output head over 1..64 caller-quantized inputs: every
+/// The WMMA Q6_K output head over 1..32 caller-quantized inputs: every
 /// width gives each input its one-input logits bit for bit, and the logits
 /// stay within float rounding of the dp4a head.
 void CheckQ6KHeadWmma() {
-  constexpr int rows = 1027, cols = 2048, tokens = 64;
+  constexpr int rows = 1027, cols = 2048, tokens = 32;
   constexpr std::size_t kBlockBytes = 128 + 64 + 16 + 2;  // block_q6_K
   const std::size_t blocks = std::size_t{rows} * (cols / 256);
   std::vector<std::uint8_t> w(blocks * kBlockBytes);
@@ -1202,7 +1202,7 @@ void CheckQ6KHeadWmma() {
                                std::to_string(old[i]));
     worst = std::max(worst, diff);
   }
-  for (const int n : {2, 7, 8, 9, 15, 16, 17, 20, 31, 32, 33, 48, 63, 64}) {
+  for (const int n : {2, 7, 8, 9, 15, 16, 17, 20, 24, 31, 32}) {
     if (qwen4exp_mmq_q6_K_head_wmma_preq(dw, dq, batch, rows, n, cols,
                                          nullptr))
       throw std::runtime_error("multi-input WMMA head launch failed");
@@ -1217,7 +1217,7 @@ void CheckQ6KHeadWmma() {
           std::to_string(n) + " first index " + std::to_string(i));
     }
   }
-  std::cout << "WMMA Q6_K head 1027x2048: 2..64 inputs equal one-input "
+  std::cout << "WMMA Q6_K head 1027x2048: 2..32 inputs equal one-input "
                "launches; largest difference from the dp4a head "
             << worst << "\n";
   for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx), dq,

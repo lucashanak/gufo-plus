@@ -886,7 +886,7 @@ private:
   bool Dense(const DeviceTensor& w, const float* x, float* out,
              std::uint32_t n_tokens, std::string* error_msg) const;
   /// The output head over Q6_K rows (DeviceModel::output_q6k) on int8
-  /// WMMA, 64 rows per weight pass: every head row takes this one route at
+  /// WMMA, 32 rows per weight pass: every head row takes this one route at
   /// any batch width.
   bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                std::string* error_msg) const;
@@ -1235,7 +1235,7 @@ private:
     void* gdn_q8_1;  ///< by the GDN epilogue (ssm_out's input)
     void* ctx_q8_1;  ///< by the attention output gate (attn_out's input)
     void* x_q8t;     ///< tiled Q8 activations of a wide batch (W8A8 route)
-    void* head_q8;   ///< Q8_1 rows of one WMMA output-head launch (64)
+    void* head_q8;   ///< Q8_1 rows of one WMMA output-head launch (32)
     float* res;
     /// The residual as BF16 between a wide prefill pass's combines.
     std::uint16_t* res16;

@@ -263,7 +263,7 @@ void RunDenseSweep(const std::vector<std::uint32_t>& batches, int reps) {
 // dp4a head in its 8-input launches against the WMMA head (64 inputs per
 // weight pass), per batch width.
 void RunHeadSweep(int reps) {
-  constexpr std::size_t m = 248320, k = 2048, kMax = 64;
+  constexpr std::size_t m = 248320, k = 2048, kMax = 32;
   constexpr std::size_t kBlockBytes = 210;
   std::uint32_t seed = 515U;
   std::vector<std::uint8_t> w(m * (k / 256) * kBlockBytes);
@@ -284,7 +284,7 @@ void RunHeadSweep(int reps) {
     throw std::runtime_error("quantize");
   auto* out = static_cast<float*>(Zeros(kMax * m * sizeof(float)));
   const auto* q8 = static_cast<const std::uint8_t*>(dq);
-  for (const int n : {1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64}) {
+  for (const int n : {1, 2, 3, 4, 8, 12, 16, 17, 20, 24, 32}) {
     const double dp4a = MedianMs(
         [&] {
           for (int r0 = 0; r0 < n; r0 += 8)

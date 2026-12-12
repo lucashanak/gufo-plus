@@ -45,7 +45,7 @@ void mul_mat_vec_q6k_dense_dispatch(const void* weights,
                                     int k, int rows, int tokens,
                                     int input_stride, hipStream_t stream);
 /// Inputs per launch of mul_mat_q6k_head_wmma_dispatch.
-constexpr int kQ6KHeadWmmaTokens = 64;
+constexpr int kQ6KHeadWmmaTokens = 32;
 void mul_mat_q6k_head_wmma_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
