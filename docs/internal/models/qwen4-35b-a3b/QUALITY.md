@@ -63,6 +63,11 @@ Next-token NLL over 23,200 positions (2,048-token passes into a 24,576
 context): 0.994198 against 0.994181, paired −0.00002 ± 0.00130. Within the
 relaxed Qwen4 gate (KL ≤ +0.001, NLL ≤ +0.003, top-1 ≥ −0.3 pp).
 
+The int8 WMMA output head on top of it (the same Q8_1 inputs and exact
+integer sub-block dots as the dp4a head, another float order) gives the same
+16K numbers and, on the 2K windows, paired KL +0.00000 ± 0.00000; per-position
+NLL moves by at most 1.6e-5 (mean 1e-6).
+
 ## UD-Q8_K_XL
 
 As of December 5, 2026: logits of a 1,699-token prose and code prompt against
