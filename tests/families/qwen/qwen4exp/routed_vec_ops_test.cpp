@@ -3,8 +3,9 @@
 // per-slot kernel for every slot: Q5_K and Q6_K experts, ragged slot counts,
 // shared, disjoint and inactive routing, runs longer than one entry.
 //
-// routed_vec_ops_test --bench [reps]: times both routes over 256 experts in
-// four weight sets (beyond the MALL) for a sweep of distinct-expert counts.
+// routed_vec_ops_test --bench [reps [slots]]: times the routes over 256
+// experts in four weight sets (beyond the MALL) for a sweep of
+// distinct-expert counts.
 // --bench-gate [reps [tokens [distinct]]]: the routed gate/up the same way.
 #include <gufo/ext/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h>
 #include <hip/hip_fp16.h>
@@ -121,8 +122,14 @@ std::vector<float> Run(int type, const void* w, const std::vector<float>& x,
   return out;
 }
 
-const int kRoutes[] = {-1, (4 << 8) | (2 << 4), (4 << 8) | (8 << 4),
-                       (8 << 8) | (2 << 4), (4 << 8) | (2 << 4) | 2};
+const int kRoutes[] = {-1,
+                       (4 << 8) | (2 << 4),
+                       (4 << 8) | (8 << 4),
+                       (8 << 8) | (2 << 4),
+                       (4 << 8) | (2 << 4) | 2,
+                       (1 << 12) | (4 << 8) | (2 << 4),
+                       (1 << 12) | (4 << 8) | (8 << 4),
+                       (1 << 12) | (8 << 8) | (2 << 4)};
 
 int Test() {
   constexpr int kExperts = 24;
@@ -296,7 +303,7 @@ int BenchGate(int reps, int only_tokens, int only_distinct) {
   return 0;
 }
 
-int Bench(int reps) {
+int Bench(int reps, int only_slots) {
   constexpr int kExperts = 256;
   constexpr int kSets = 4;
   for (const int type : {kQ6K, kQ5K}) {
@@ -304,6 +311,8 @@ int Bench(int reps) {
     for (int i = 0; i < kSets; ++i)
       sets.push_back(Upload(MakeExperts(type, kExperts, 77U + i)));
     for (const int slots : {16, 32, 64, 128, 176, 256}) {
+      if (only_slots > 0 && slots != only_slots)
+        continue;
       const auto x = Inputs(slots, 5U);
       float* d_x = Upload(x);
       float* d_out =
@@ -330,8 +339,10 @@ int Bench(int reps) {
         }
         std::printf("%s slots %3d distinct %3d:",
                     type == kQ6K ? "Q6_K" : "Q5_K", slots, distinct);
-        for (const int route : {0, (4 << 8) | (2 << 4), (4 << 8) | (8 << 4),
-                                (8 << 8) | (2 << 4)}) {
+        for (const int route :
+             {0, (4 << 8) | (2 << 4), (4 << 8) | (8 << 4), (8 << 8) | (2 << 4),
+              (1 << 12) | (4 << 8) | (2 << 4), (1 << 12) | (4 << 8) | (8 << 4),
+              (1 << 12) | (8 << 8) | (2 << 4)}) {
           hipEvent_t start;
           hipEvent_t stop;
           CheckHip(hipEventCreate(&start), "event");
@@ -379,7 +390,8 @@ int main(int argc, char** argv) {
                        argc > 3 ? std::atoi(argv[3]) : 0,
                        argc > 4 ? std::atoi(argv[4]) : 0);
     if (argc > 1 && std::string(argv[1]) == "--bench")
-      return Bench(argc > 2 ? std::atoi(argv[2]) : 200);
+      return Bench(argc > 2 ? std::atoi(argv[2]) : 200,
+                   argc > 3 ? std::atoi(argv[3]) : 0);
     return Test();
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
