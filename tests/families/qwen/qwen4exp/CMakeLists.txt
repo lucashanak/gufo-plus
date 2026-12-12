@@ -291,6 +291,9 @@ target_link_libraries(qwen4exp_attn_bench PRIVATE qwen4exp_test_hip)
 add_executable(qwen4exp_decode_attn_bench EXCLUDE_FROM_ALL decode_attn_bench.cpp)
 target_link_libraries(qwen4exp_decode_attn_bench PRIVATE qwen4exp_test_hip)
 
+add_executable(qwen4exp_gdn_batch_bench EXCLUDE_FROM_ALL gdn_batch_bench.cpp)
+target_link_libraries(qwen4exp_gdn_batch_bench PRIVATE qwen4exp_test_hip)
+
 add_executable(qwen4exp_routed_gemm_bench EXCLUDE_FROM_ALL routed_gemm_bench.cpp)
 target_link_libraries(qwen4exp_routed_gemm_bench PRIVATE qwen4exp_test_hip)
 
