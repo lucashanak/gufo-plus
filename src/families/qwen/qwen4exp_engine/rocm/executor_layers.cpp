@@ -989,7 +989,8 @@ void Executor::FinishPrefetch() const {
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, bool speculative, std::string* error_msg,
                    bool embeddings_ready,
-                   std::span<PrefillCheckpoint* const> checkpoints) const {
+                   std::span<PrefillCheckpoint* const> checkpoints,
+                   bool projected) const {
   const Config& c = config();
   if (!embeddings_ready && !WaitPle(error_msg)) {
     return false;
@@ -1006,20 +1007,22 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
     }
   }
   const std::uint32_t hc_dim = c.HcDim();
-  Q8Input emb;
-  if (!Quantize(s_.ple_emb, n, c.PleEmbeddingDim(), &emb, error_msg) ||
-      !Dense(l.ple_key, emb, s_.ple_key, error_msg) ||
-      !Dense(l.ple_value, emb, s_.ple_value, error_msg)) {
-    return false;
+  if (!projected) {
+    Q8Input emb;
+    if (!Quantize(s_.ple_emb, n, c.PleEmbeddingDim(), &emb, error_msg) ||
+        !Dense(l.ple_key, emb, s_.ple_key, error_msg) ||
+        !Dense(l.ple_value, emb, s_.ple_value, error_msg)) {
+      return false;
+    }
+    RmsNormRows(s_.ple_key, l.ple_norm_key.f32(), s_.ple_key, n, hc_dim,
+                c.hc_count, c.rms_eps, stream_);
+    RmsNormRows(res, l.ple_norm_query.f32(), s_.ple_query, n, hc_dim,
+                c.hc_count, c.rms_eps, stream_);
+    PleGate(s_.ple_key, s_.ple_query, s_.ple_value, s_.ple_gated, n,
+            c.hidden_size, c.hc_count, stream_);
+    RmsNormRows(s_.ple_gated, l.ple_norm_conv.f32(), s_.ple_norm, n, hc_dim,
+                c.hc_count, c.rms_eps, stream_);
   }
-  RmsNormRows(s_.ple_key, l.ple_norm_key.f32(), s_.ple_key, n, hc_dim,
-              c.hc_count, c.rms_eps, stream_);
-  RmsNormRows(res, l.ple_norm_query.f32(), s_.ple_query, n, hc_dim, c.hc_count,
-              c.rms_eps, stream_);
-  PleGate(s_.ple_key, s_.ple_query, s_.ple_value, s_.ple_gated, n,
-          c.hidden_size, c.hc_count, stream_);
-  RmsNormRows(s_.ple_gated, l.ple_norm_conv.f32(), s_.ple_norm, n, hc_dim,
-              c.hc_count, c.rms_eps, stream_);
   for (const auto* checkpoint : checkpoints)
     HistoryPrefix(s_.ple_norm, hc_dim, session.ple_history_,
                   checkpoint->state->ple_history_, checkpoint->tokens, hc_dim,
@@ -1030,6 +1033,45 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
           c.ple_conv_kernel, c.ple_ngram_size, stream_);
   PleInject(res, s_.ple_gated, s_.ple_conv,
             static_cast<std::size_t>(n) * hc_dim, stream_);
+  return true;
+}
+
+bool Executor::PleProjectRows(const DeviceLayer& l, const Scratch& base,
+                              std::uint32_t rows) const {
+  const Config& c = config();
+  // Ple's Dense takes SmallGemm for these (at most kVecBatch rows per
+  // segment, outside prefill); a Q8_0 or F16-uploaded projection keeps the
+  // per-session route.
+  const auto small = [&](const DeviceTensor& w) {
+    return !w.empty() && w.format_state == nullptr && !w.f16_projection &&
+           (w.type == GgmlType::kF32 || w.type == GgmlType::kBF16 ||
+            w.type == GgmlType::kF16) &&
+           w.cols == c.PleEmbeddingDim();
+  };
+  if (prefill_phase || !small(l.ple_key) || !small(l.ple_value))
+    return false;
+  const auto aligned = [](const void* p) {
+    return reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
+  };
+  if (!aligned(l.ple_key.data) || !aligned(l.ple_value.data) ||
+      !aligned(base.ple_emb) || l.ple_key.cols % (32 * 4 * 4) != 0)
+    return false;
+  const std::uint32_t hc_dim = c.HcDim();
+  if (!SmallGemmWholeRows(l.ple_key.data, SmallType(l.ple_key.type),
+                          base.ple_emb, base.ple_key, rows, l.ple_key.rows,
+                          l.ple_key.cols, stream_) ||
+      !SmallGemmWholeRows(l.ple_value.data, SmallType(l.ple_value.type),
+                          base.ple_emb, base.ple_value, rows, l.ple_value.rows,
+                          l.ple_value.cols, stream_))
+    return false;
+  RmsNormRows(base.ple_key, l.ple_norm_key.f32(), base.ple_key, rows, hc_dim,
+              c.hc_count, c.rms_eps, stream_);
+  RmsNormRows(base.res, l.ple_norm_query.f32(), base.ple_query, rows, hc_dim,
+              c.hc_count, c.rms_eps, stream_);
+  PleGate(base.ple_key, base.ple_query, base.ple_value, base.ple_gated, rows,
+          c.hidden_size, c.hc_count, stream_);
+  RmsNormRows(base.ple_gated, l.ple_norm_conv.f32(), base.ple_norm, rows,
+              hc_dim, c.hc_count, c.rms_eps, stream_);
   return true;
 }
 
