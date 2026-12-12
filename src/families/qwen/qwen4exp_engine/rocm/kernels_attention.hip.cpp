@@ -472,15 +472,18 @@ __device__ __forceinline__ void SelectWmma(const v16h (&hi)[kSelectSteps],
 
 // Prefill passes: each F32 query is split into an F16 high part and a low
 // part scaled by 2^11; both products with the F16 keys are exact in F32. A
-// workgroup keeps 32 queries' fragments in registers (four per wave) and
-// streams 64-block key panels through LDS, reading each key once per 32
-// queries instead of once per query.
-constexpr std::uint32_t kTiledQueries = 4 * (kThreads / 32);
+// workgroup of 32 waves keeps 128 queries' fragments in registers (four per
+// wave) and streams 64-block key panels through LDS, reading each key once
+// per 128 queries instead of once per query (32 queries per 256 threads
+// read the key panels four times as often: 11-15 % slower at 43K-175K).
+constexpr std::uint32_t kTiledThreads = 1024;
+
+constexpr std::uint32_t kTiledQueries = 4 * (kTiledThreads / 32);
 constexpr std::uint32_t kTiledPanel = 64;
 constexpr std::uint32_t kTiledChunk = 256;
 constexpr std::uint32_t kTiledStride = kSelectDim + 8;
 
-__launch_bounds__(kThreads) __global__ void SelectScoreTiledKernel(
+__launch_bounds__(kTiledThreads) __global__ void SelectScoreTiledKernel(
     const float* __restrict__ q, const __half* __restrict__ blocks,
     float* __restrict__ scores, std::uint32_t n_tokens,
     const std::uint32_t* start_pos, std::uint32_t first_token,
@@ -516,7 +519,7 @@ __launch_bounds__(kThreads) __global__ void SelectScoreTiledKernel(
   }
   for (std::uint32_t p0 = b_begin; p0 < b_end; p0 += kTiledPanel) {
     for (std::uint32_t i = threadIdx.x; i < kTiledPanel * (kSelectDim / 8);
-         i += kThreads) {
+         i += kTiledThreads) {
       const std::uint32_t r = i / (kSelectDim / 8);
       const std::uint32_t c = i % (kSelectDim / 8);
       const std::uint32_t b = p0 + r;
@@ -2295,7 +2298,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   if (prefill) {
     const dim3 grid((n_tokens + kTiledQueries - 1) / kTiledQueries,
                     (grid_blocks + kTiledChunk - 1) / kTiledChunk);
-    hipLaunchKernelGGL(SelectScoreTiledKernel, grid, dim3(kThreads), 0,
+    hipLaunchKernelGGL(SelectScoreTiledKernel, grid, dim3(kTiledThreads), 0,
                        stream, q, blocks, scores, n_tokens, start_pos,
                        first_token, ratio, budget, max_blocks);
   } else {
