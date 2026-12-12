@@ -147,7 +147,7 @@ __launch_bounds__(32, 1) static __global__
 // d0 * dot once, as d0 * float(dot) does, without the conversion. Two plain
 // tiles keep the conversion: their multiplies already pair (VOPD).
 template<int token_tiles, bool ragged, bool grouped = false,
-         bool packed = false>
+         bool packed = false, int unroll = 1>
 __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
     const block_q8_0* __restrict__ weights,
     const block_q8_1* __restrict__ input, float* __restrict__ output,
@@ -180,9 +180,53 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
   };
   const int odd = sub / 8;  // a packed column's part parity
   const int packed_token = min(token_tiles * 16 + sub % 8, tokens - 1);
-  for (int kb = wave; kb < blocks; kb += 8) {
-    const auto* w = weights + min(first_row + sub, rows - 1) * blocks + kb;
-    const float scale = __half2float(w->d);
+  // `unroll` iterations' weight and input loads are issued before the
+  // first of them is computed (more bytes in flight per wave); each
+  // accumulator still takes its blocks in the same order.
+  constexpr int kTiles = token_tiles + (packed ? 1 : 0);
+  for (int kb0 = wave; kb0 < blocks; kb0 += 8 * unroll) {
+    float scale_u[unroll];
+    Int4 codes_u[unroll][4];
+    float xs_u[unroll][kTiles];
+    int xv_u[unroll][kTiles][4][2];
+#pragma unroll
+    for (int u = 0; u < unroll; ++u) {
+      const int kb = min(kb0 + 8 * u, blocks - 1);
+      const auto* w = weights + min(first_row + sub, rows - 1) * blocks + kb;
+      scale_u[u] = __half2float(w->d);
+#pragma unroll
+      for (int part = 0; part < 4; ++part)
+        codes_u[u][part] = {get_int_b2(w->qs, 2 * part),
+                            get_int_b2(w->qs, 2 * part + 1), 0, 0};
+#pragma unroll
+      for (int tile = 0; tile < token_tiles; ++tile) {
+        const int token = ragged && tile == token_tiles - 1
+                              ? min(tile * 16 + sub, tokens - 1)
+                              : tile * 16 + sub;
+        const auto* x = input + token * input_stride + kb;
+        xs_u[u][tile] = __low2float(x->ds);
+#pragma unroll
+        for (int part = 0; part < 4; ++part) {
+          xv_u[u][tile][part][0] = get_int_b4(x->qs, 2 * part);
+          xv_u[u][tile][part][1] = get_int_b4(x->qs, 2 * part + 1);
+        }
+      }
+      if constexpr (packed) {
+        const auto* x = input + packed_token * input_stride + kb;
+        xs_u[u][token_tiles] = __low2float(x->ds);
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+          const int part = 2 * pair + odd;
+          xv_u[u][token_tiles][pair][0] = get_int_b4(x->qs, 2 * part);
+          xv_u[u][token_tiles][pair][1] = get_int_b4(x->qs, 2 * part + 1);
+        }
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < unroll; ++u) {
+    if (kb0 + 8 * u >= blocks)
+      break;
+    const float scale = scale_u[u];
     float scales[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i)
@@ -191,22 +235,14 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       bias[i] = __fmul_rn(scales[i], -12582912.0f);
-    Int4 codes[4];
-#pragma unroll
-    for (int part = 0; part < 4; ++part)
-      codes[part] = {get_int_b2(w->qs, 2 * part),
-                     get_int_b2(w->qs, 2 * part + 1), 0, 0};
+    const auto& codes = codes_u[u];
 #pragma unroll
     for (int tile = 0; tile < token_tiles; ++tile) {
-      const int token = ragged && tile == token_tiles - 1
-                            ? min(tile * 16 + sub, tokens - 1)
-                            : tile * 16 + sub;
-      const auto* x = input + token * input_stride + kb;
-      const float x_scale = __low2float(x->ds);
+      const float x_scale = xs_u[u][tile];
 #pragma unroll
       for (int part = 0; part < 4; ++part) {
-        const Int4 values = {get_int_b4(x->qs, 2 * part),
-                              get_int_b4(x->qs, 2 * part + 1), 0, 0};
+        const Int4 values = {xv_u[u][tile][part][0], xv_u[u][tile][part][1],
+                             0, 0};
         Int8 dots = start;
         dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
             true, codes[part], true, values, dots, false);
@@ -218,16 +254,14 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
       }
     }
     if constexpr (packed) {
-      const auto* x = input + packed_token * input_stride + kb;
-      const float x_scale = __low2float(x->ds);
+      const float x_scale = xs_u[u][token_tiles];
 #pragma unroll
       for (int pair = 0; pair < 2; ++pair) {
-        const int part = 2 * pair + odd;
         const Int4 two_parts = {codes[2 * pair][0], codes[2 * pair][1],
                                 codes[2 * pair + 1][0],
                                 codes[2 * pair + 1][1]};
-        const int a0 = get_int_b4(x->qs, 2 * part);
-        const int a1 = get_int_b4(x->qs, 2 * part + 1);
+        const int a0 = xv_u[u][token_tiles][pair][0];
+        const int a1 = xv_u[u][token_tiles][pair][1];
         const Int4 values = odd ? Int4{0, 0, a0, a1} : Int4{a0, a1, 0, 0};
         Int8 dots = start;
         dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
@@ -238,6 +272,7 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
               __fmaf_rn(x_scale, scaled(scales[i], dots[i], bias[i]),
                         acc_packed[pair][i]);
       }
+    }
     }
   }
   // Reuse the 32 KiB transpose for each token tile. One thread reduces each
@@ -1080,25 +1115,54 @@ static void launch_q8_batch(const void* weights, const void* gate,
   }
 }
 
-template<int token_tiles>
-static void launch_q8_matrix(const void* weights, const block_q8_1* input,
-                             float* output, int k, int rows, int tokens,
-                             int input_stride, hipStream_t stream) {
+template<int token_tiles, int unroll>
+static void launch_q8_matrix_u(const void* weights, const block_q8_1* input,
+                               float* output, int k, int rows, int tokens,
+                               int input_stride, hipStream_t stream) {
   if (tokens > 16 * token_tiles)
-    mul_mat_q8_decode_batch<token_tiles, false, false, true>
+    mul_mat_q8_decode_batch<token_tiles, false, false, true, unroll>
         <<<(rows + 15) / 16, 256, 0, stream>>>(
             static_cast<const block_q8_0*>(weights), input, output, k, rows,
             input_stride, tokens);
   else if (tokens == 16 * token_tiles)
-    mul_mat_q8_decode_batch<token_tiles, false>
+    mul_mat_q8_decode_batch<token_tiles, false, false, false, unroll>
         <<<(rows + 15) / 16, 256, 0, stream>>>(
             static_cast<const block_q8_0*>(weights), input, output, k, rows,
             input_stride, tokens);
   else
-    mul_mat_q8_decode_batch<token_tiles, true>
+    mul_mat_q8_decode_batch<token_tiles, true, false, false, unroll>
         <<<(rows + 15) / 16, 256, 0, stream>>>(
             static_cast<const block_q8_0*>(weights), input, output, k, rows,
             input_stride, tokens);
+}
+
+// GUFO_Q8_DECODE_UNROLL (1, 2 or 4; experiment): blocks per wave in flight.
+static int q8_decode_unroll() {
+  static const int u = [] {
+    const char* v = std::getenv("GUFO_Q8_DECODE_UNROLL");
+    const int n = v != nullptr ? std::atoi(v) : 1;
+    return n == 2 || n == 4 ? n : 1;
+  }();
+  return u;
+}
+
+template<int token_tiles>
+static void launch_q8_matrix(const void* weights, const block_q8_1* input,
+                             float* output, int k, int rows, int tokens,
+                             int input_stride, hipStream_t stream) {
+  switch (q8_decode_unroll()) {
+    case 2:
+      launch_q8_matrix_u<token_tiles, 2>(weights, input, output, k, rows,
+                                         tokens, input_stride, stream);
+      return;
+    case 4:
+      launch_q8_matrix_u<token_tiles, 4>(weights, input, output, k, rows,
+                                         tokens, input_stride, stream);
+      return;
+    default:
+      launch_q8_matrix_u<token_tiles, 1>(weights, input, output, k, rows,
+                                         tokens, input_stride, stream);
+  }
 }
 
 int prepare_q8_decode() {

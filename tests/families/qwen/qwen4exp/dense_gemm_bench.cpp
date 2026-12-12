@@ -258,6 +258,68 @@ void RunDenseSweep(const std::vector<std::uint32_t>& batches, int reps) {
   CheckHip(hipFree(evict_dst), "hipFree");
 }
 
+/// The `decode` mode: Qwen4-35B-A3B's Q8_0 decode projections at 1-32
+/// batched rows (DenseBatch: one launch for up to 32 rows), cold, with each
+/// width's rows checked against the one-row projection's bytes.
+void RunDecodeSweep(int reps) {
+  struct Shape {
+    const char* name;
+    int m, k;
+  };
+  const Shape shapes[] = {{"ssm_in", 12288, 2048}, {"attn_in", 9216, 2048},
+                          {"ssm_out", 2048, 6144}, {"attn_out", 2048, 4096},
+                          {"hc_up", 8192, 256}};
+  constexpr std::size_t kEvict = 256u << 20;
+  void* evict_src = Zeros(kEvict);
+  void* evict_dst = Zeros(kEvict);
+  const auto evict = [&] {
+    CheckHip(hipMemcpyAsync(evict_dst, evict_src, kEvict,
+                            hipMemcpyDeviceToDevice, nullptr),
+             "evict");
+  };
+  constexpr int kMax = 32;
+  for (const auto& shape : shapes) {
+    const auto host = Q8Weights(shape.m, shape.k, 91U + shape.m);
+    auto* w = Upload(host);
+    auto* x = Upload(FloatActivations(std::size_t{kMax} * shape.k, 92U));
+    void* xq = Zeros(qwen4exp_mmq_q8_1_bytes(kMax, shape.k));
+    if (qwen4exp_mmq_quantize_q8_1(x, xq, kMax, shape.k, nullptr))
+      throw std::runtime_error("quantize");
+    const std::size_t out_bytes = std::size_t{kMax} * shape.m * 4;
+    auto* ref = static_cast<float*>(Zeros(out_bytes));
+    auto* y = static_cast<float*>(Zeros(out_bytes));
+    const auto* q8 = static_cast<const std::uint8_t*>(xq);
+    for (int r = 0; r < kMax; ++r)
+      if (qwen4exp_mmq_q8_0_dense_vec_preq(
+              w, nullptr, q8 + qwen4exp_mmq_q8_1_bytes(r, shape.k),
+              ref + std::size_t{r} * shape.m, shape.m, 1, shape.k, nullptr))
+        throw std::runtime_error("scalar projection");
+    CheckHip(hipDeviceSynchronize(), "ref");
+    const double gb = static_cast<double>(host.size()) / 1e9;
+    for (const int n : {1, 4, 8, 9, 12, 16, 17, 20, 24, 25, 28, 32}) {
+      const auto launch = [&] {
+        if (qwen4exp_mmq_q8_0_dense_vec_preq(w, nullptr, xq, y, shape.m, n,
+                                             shape.k, nullptr))
+          throw std::runtime_error("batched projection");
+      };
+      CheckHip(hipMemset(y, 0, out_bytes), "clear");
+      launch();
+      CheckHip(hipDeviceSynchronize(), "batched");
+      const std::size_t bytes = std::size_t{n} * shape.m * 4;
+      const bool same = Hash(y, bytes) == Hash(ref, bytes);
+      const double ms = ColdMedianMs(launch, evict, reps);
+      std::printf("%-8s m %5d k %4d rows %2d  %8.1f us  %6.1f GB/s  %s\n",
+                  shape.name, shape.m, shape.k, n, ms * 1e3, gb / ms * 1e3,
+                  same ? "same" : "DIFFERS");
+    }
+    for (void* p : {static_cast<void*>(w), static_cast<void*>(x), xq,
+                    static_cast<void*>(ref), static_cast<void*>(y)})
+      CheckHip(hipFree(p), "hipFree");
+  }
+  CheckHip(hipFree(evict_src), "hipFree");
+  CheckHip(hipFree(evict_dst), "hipFree");
+}
+
 /// The `sketch` mode: the C8 draft round's prefix head (98,304 Q4_K rows of
 /// K = 2048) for 1-8 greedy rows: the dense Q4_K kernel against the batched
 /// two-bit sketch with exact rescoring near each row's maximum, cold.
@@ -494,6 +556,10 @@ int main(int argc, char** argv) try {
   }
   if (argc > 3 && std::string(argv[3]) == "small") {
     RunSmallSweep(reps);
+    return 0;
+  }
+  if (argc > 3 && std::string(argv[3]) == "decode") {
+    RunDecodeSweep(reps);
     return 0;
   }
   if (argc > 3 && std::string(argv[3]) == "dense") {
