@@ -1579,6 +1579,25 @@ bool Executor::DraftLogits(const Session& session, const float* x,
   return DraftTableLogits(session, x, logits + prefix.rows, error_msg);
 }
 
+bool Executor::DraftSketchRows(const float* x, std::uint32_t rows,
+                               float* logits, std::size_t stride,
+                               std::string* error_msg) const {
+  const auto& prefix = model_->draft_output();
+  const auto& sketch = model_->draft_sketch();
+  Q8Input q;
+  if (!Quantize(x, rows, prefix.cols, &q, error_msg))
+    return false;
+  if (qwen4exp_mmq_q4_K_sketch_rows_preq(
+          sketch.codes, sketch.scales, sketch.row_scales, prefix.data, q.data,
+          logits, static_cast<int>(stride), sketch.counters,
+          static_cast<int>(prefix.rows), static_cast<int>(rows),
+          static_cast<int>(prefix.cols), kDraftSketchMargin, stream_) != 0) {
+    AssignError(error_msg, "batched Q4_K draft head sketch failed");
+    return false;
+  }
+  return true;
+}
+
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
                               std::string* error_msg) const {
   if (depth <= session.rollback_depth_)

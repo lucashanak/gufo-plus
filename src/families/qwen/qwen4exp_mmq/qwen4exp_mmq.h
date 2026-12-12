@@ -73,6 +73,16 @@ int qwen4exp_mmq_q4_K_sketch_vec_preq(const void* codes, const void* scales,
                                  uint32_t* counters, int M, int K, float margin,
                                  hipStream_t stream);
 
+// The sketch for 1–8 caller-quantized rows (a batched greedy draft round):
+// row t's logits at out + t * out_stride, each as its own
+// qwen4exp_mmq_q4_K_sketch_vec_preq call gives them. counters holds 11 words.
+int qwen4exp_mmq_q4_K_sketch_rows_preq(const void* codes, const void* scales,
+                                       const float* row_scales, const void* W,
+                                       const void* X_q8, float* out,
+                                       int out_stride, uint32_t* counters,
+                                       int M, int N, int K, float margin,
+                                       hipStream_t stream);
+
 // Q4_K/Q5_K/Q8_0 gate/up for 1–8 tokens, with the SwiGLU result in out.
 // Q4_K also accepts up to 64 independent rows, grouped by expert.
 int qwen4exp_mmq_moe_gated_vec(int weight_type, const void* gate, const void* up,

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <stdexcept>
@@ -558,6 +559,16 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   return true;
 }
 
+// GUFO_Q4_NO_BATCH_SKETCH=1 keeps batched greedy rounds on the dense
+// prefix head (A/B against the sketch).
+static bool BatchSketch() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_Q4_NO_BATCH_SKETCH");
+    return v == nullptr || *v == '\0' || *v == '0';
+  }();
+  return on;
+}
+
 bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                         std::string* error) const {
   selected_logits_ = nullptr;
@@ -666,6 +677,20 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                                  : batch_logits_ + subset_rows * kSmall +
                                        (slot[i] - subset_rows) * vocab;
   };
+  // Greedy small-head rows find their argmax in the two-bit sketch of the
+  // prefix and rescore only the rows near it, as one greedy draft does alone
+  // (DraftLogits): the argmax is the dense head's, the confidence sums
+  // sketch terms for the far tail. A sampled row needs exact candidates.
+  const auto& sketch = model_->draft_sketch();
+  const bool sketch_rows =
+      subset_rows != 0 && subset_rows <= kDecodeRows && sketch.codes != nullptr &&
+      prefix_head.type == GgmlType::kQ4_K &&
+      prefix_head.format_state == nullptr && BatchSketch() && [&] {
+        for (std::uint32_t i = 0; i < n; ++i)
+          if (slot[i] < subset_rows && items[i].output.candidates != nullptr)
+            return false;
+        return true;
+      }();
   const Scratch base = s_;
   const auto body = [&]() {
     if (!AnyActive(items))
@@ -681,7 +706,20 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       return false;
     if (!AnyActive(items))
       return true;
-    if (subset_rows != 0) {
+    if (sketch_rows) {
+      if (!DraftSketchRows(base.mixed, subset_rows, batch_logits_, kSmall,
+                           error))
+        return false;
+      for (std::uint32_t i = 0; i < n; ++i) {
+        if (slot[i] >= subset_rows)
+          continue;
+        const Session& session = *items[i].session;
+        if (!DraftTableLogits(
+                session, base.mixed + std::size_t{slot[i]} * full_head.cols,
+                logits_of(i) + prefix, error))
+          return false;
+      }
+    } else if (subset_rows != 0) {
       float* staged =
           batch_logits_ + capacity - std::size_t{subset_rows} * prefix;
       if (!DenseBatch(prefix_head, base.mixed, staged, subset_rows, error) ||
@@ -1378,7 +1416,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       const bool ple_rows =
           c.IsPleLayer(il) &&
           (wide || std::ranges::all_of(items, [](const BatchItem& item) {
-            return item.tokens.size() <= kVecBatch;
+            return item.tokens.size() <= kDecodeRows;
           })) &&
           PleProjectRows(l, base, rows);
       for (std::size_t i = 0; i < items.size(); ++i) {

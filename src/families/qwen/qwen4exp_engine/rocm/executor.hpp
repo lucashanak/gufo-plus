@@ -1057,6 +1057,10 @@ private:
   /// from DeviceModel::draft_sketch().
   bool DraftLogits(const Session& session, const float* x, float* logits,
                    bool sketch, std::string* error_msg) const;
+  /// The prefix head's sketch logits (DraftLogits with `sketch`) of 1-8
+  /// rows of x in one launch, row r at logits + r * stride.
+  bool DraftSketchRows(const float* x, std::uint32_t rows, float* logits,
+                       std::size_t stride, std::string* error_msg) const;
   /// Selects the greedy token or compact candidates from MTP draft logits.
   /// With `draft`, the logits come from that session's small head and the
   /// returned IDs are remapped to token IDs.

@@ -31,6 +31,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 
 namespace {
 
@@ -255,6 +256,73 @@ void RunDenseSweep(const std::vector<std::uint32_t>& batches, int reps) {
   }
   CheckHip(hipFree(evict_src), "hipFree");
   CheckHip(hipFree(evict_dst), "hipFree");
+}
+
+/// The `head` mode: the C8 draft round's prefix head (98,304 Q4_K rows of
+/// K = 2048) for 1-8 greedy rows: the dense Q4_K kernel against the batched
+/// two-bit sketch with exact rescoring near each row's maximum, cold.
+void RunHeadSweep(int reps) {
+  constexpr std::uint32_t kRows = 98304, kCols = 2048, kBlocks = kCols / 32;
+  constexpr float kMargin = 10.0F;
+  std::uint32_t seed = 11U;
+  std::vector<std::uint8_t> q8(std::size_t{kRows} * kBlocks * 34);
+  for (std::size_t b = 0; b < std::size_t{kRows} * kBlocks; ++b) {
+    const __half d = __float2half(
+        1.0e-4F * static_cast<float>(1 + Next(&seed) % 100));
+    std::memcpy(&q8[b * 34], &d, 2);
+    for (int i = 0; i < 32; ++i)
+      q8[b * 34 + 2 + i] = static_cast<std::uint8_t>(
+          static_cast<std::int8_t>(static_cast<int>(Next(&seed) % 255) - 127));
+  }
+  auto* d_q8 = Upload(q8);
+  const std::size_t q4_bytes = std::size_t{kRows} * (kCols / 256) * 144;
+  const std::size_t groups = std::size_t{kRows} * kBlocks;
+  void* q4 = Zeros(q4_bytes + 4096);
+  void* codes = Zeros(groups * sizeof(q::DraftSketchGroup));
+  void* scales = Zeros(groups);
+  auto* row_scales = static_cast<float*>(Zeros(kRows * sizeof(float)));
+  auto* counters = static_cast<std::uint32_t*>(Zeros(16 * sizeof(std::uint32_t)));
+  q::QuantizeQ8_0ToQ4K(d_q8, q4, kRows, kCols, nullptr);
+  q::SketchQ4K(q4, codes, scales, row_scales, kRows, kCols, nullptr);
+  CheckHip(hipDeviceSynchronize(), "head prep");
+  CheckHip(hipFree(d_q8), "hipFree");
+  auto* x = Upload(FloatActivations(std::size_t{8} * kCols, 5U));
+  void* xq = Zeros(qwen4exp_mmq_q8_1_bytes(8, kCols));
+  if (qwen4exp_mmq_quantize_q8_1(x, xq, 8, kCols, nullptr) != 0)
+    throw std::runtime_error("head quantize");
+  auto* out = static_cast<float*>(Zeros(std::size_t{8} * kRows * 4));
+  constexpr std::size_t kEvict = 256u << 20;
+  void* evict_src = Zeros(kEvict);
+  void* evict_dst = Zeros(kEvict);
+  const auto evict = [&] {
+    CheckHip(hipMemcpyAsync(evict_dst, evict_src, kEvict,
+                            hipMemcpyDeviceToDevice, nullptr),
+             "evict");
+  };
+  for (int tokens = 1; tokens <= 8; ++tokens) {
+    const double dense = ColdMedianMs(
+        [&] {
+          if (qwen4exp_mmq_q4_K_dense_vec_preq(q4, xq, out, kRows, tokens,
+                                               kCols, nullptr) != 0)
+            throw std::runtime_error("head dense");
+        },
+        evict, reps);
+    const double sketch = ColdMedianMs(
+        [&] {
+          if (qwen4exp_mmq_q4_K_sketch_rows_preq(
+                  codes, scales, row_scales, q4, xq, out, kRows, counters,
+                  kRows, tokens, kCols, kMargin, nullptr) != 0)
+            throw std::runtime_error("head sketch");
+        },
+        evict, reps);
+    std::printf("head rows %d  dense %8.4f ms  sketch %8.4f ms\n", tokens,
+                dense, sketch);
+  }
+  for (void* p : {static_cast<void*>(q4), codes, scales,
+                  static_cast<void*>(row_scales), static_cast<void*>(counters),
+                  static_cast<void*>(x), xq, static_cast<void*>(out),
+                  evict_src, evict_dst})
+    CheckHip(hipFree(p), "hipFree");
 }
 
 /// The `small` mode: SmallGemm's decode-batch projections (router and GDN

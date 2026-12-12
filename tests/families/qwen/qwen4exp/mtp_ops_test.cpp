@@ -720,11 +720,14 @@ void CheckQ4KSketch() {
   auto codes = Allocate<q::DraftSketchGroup>(groups);
   auto scales = Allocate<std::uint8_t>(groups);
   auto row_scales = Allocate<float>(kRows);
-  auto counters = Allocate<std::uint32_t>(2);
+  // The model's counter words: the one-row sketch's two, then the batched
+  // sketch's eight maxima and exit count.
+  constexpr std::size_t kCounters = 11;
+  auto counters = Allocate<std::uint32_t>(kCounters);
   CheckHip(
       hipMemcpy(device_q8.get(), q8.data(), q8.size(), hipMemcpyHostToDevice),
       "sketch Q8_0 rows");
-  CheckHip(hipMemset(counters.get(), 0, 2 * sizeof(std::uint32_t)),
+  CheckHip(hipMemset(counters.get(), 0, kCounters * sizeof(std::uint32_t)),
            "sketch counters");
   q::QuantizeQ8_0ToQ4K(device_q8.get(), device_q4.get(), kRows, kCols, nullptr);
   q::SketchQ4K(device_q4.get(), codes.get(), scales.get(), row_scales.get(),
@@ -822,6 +825,67 @@ void CheckQ4KSketch() {
     };
     if (first_max(m) != first_max(e))
       throw std::runtime_error("sketch argmax differs from the exact head");
+  }
+  // The batched sketch (a greedy draft round of 1-8 sessions): each row
+  // the same bits as that row's own sketch call, at a padded row stride,
+  // and every counter word back at zero.
+  {
+    constexpr std::uint32_t kTokens = 8;
+    const std::size_t stride = kRows + 37;
+    std::vector<float> xs(std::size_t{kTokens} * kCols);
+    for (auto& v : xs)
+      v = static_cast<float>(static_cast<int>(next() % 2001) - 1000) / 400.0F;
+    auto device_xs = Allocate<float>(xs.size());
+    auto xs_q8 = Allocate<std::uint8_t>(
+        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kTokens), kCols));
+    auto single = Allocate<float>(kRows);
+    auto rows_out = Allocate<float>(kTokens * stride);
+    CheckHip(hipMemcpy(device_xs.get(), xs.data(), xs.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "sketch rows input");
+    if (qwen4exp_mmq_quantize_q8_1(device_xs.get(), xs_q8.get(), kTokens,
+                                   kCols, nullptr) != 0)
+      throw std::runtime_error("sketch rows quantization");
+    const std::size_t row_q8 = qwen4exp_mmq_q8_1_bytes(1, kCols);
+    std::vector<float> want(kRows), got(kTokens * stride);
+    for (std::uint32_t tokens = 1; tokens <= kTokens; ++tokens) {
+      for (const float margin : {kMargin, INFINITY}) {
+        if (qwen4exp_mmq_q4_K_sketch_rows_preq(
+                codes.get(), scales.get(), row_scales.get(), device_q4.get(),
+                xs_q8.get(), rows_out.get(), static_cast<int>(stride),
+                counters.get(), kRows, static_cast<int>(tokens), kCols, margin,
+                nullptr) != 0)
+          throw std::runtime_error("sketch rows projection");
+        CheckHip(hipMemcpy(got.data(), rows_out.get(),
+                           tokens * stride * sizeof(float),
+                           hipMemcpyDeviceToHost),
+                 "sketch rows logits");
+        for (std::uint32_t t = 0; t < tokens; ++t) {
+          if (qwen4exp_mmq_q4_K_sketch_vec_preq(
+                  codes.get(), scales.get(), row_scales.get(), device_q4.get(),
+                  xs_q8.get() + t * row_q8, single.get(), counters.get(),
+                  kRows, kCols, margin, nullptr) != 0)
+            throw std::runtime_error("sketch rows reference");
+          CheckHip(hipMemcpy(want.data(), single.get(), kRows * sizeof(float),
+                             hipMemcpyDeviceToHost),
+                   "sketch rows reference logits");
+          if (std::memcmp(want.data(), got.data() + t * stride,
+                          kRows * sizeof(float)) != 0)
+            throw std::runtime_error(
+                "batched sketch row " + std::to_string(t) + " of " +
+                std::to_string(tokens) + " differs from its own sketch");
+        }
+        std::uint32_t words[kCounters];
+        CheckHip(hipMemcpy(words, counters.get(), sizeof(words),
+                           hipMemcpyDeviceToHost),
+                 "sketch rows counters");
+        for (const auto w : words)
+          if (w != 0)
+            throw std::runtime_error("batched sketch counters not cleared");
+      }
+    }
+    std::cout << "Q4_K draft head sketch: 1-8 batched rows match their own "
+                 "sketch bit for bit\n";
   }
   if (!(std::sqrt(error / norm) < 0.5))
     throw std::runtime_error("sketch logit error " +

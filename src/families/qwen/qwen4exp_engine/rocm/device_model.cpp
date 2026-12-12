@@ -1042,7 +1042,8 @@ bool DeviceModel::SetDraftVocab(
       void* sketch = nullptr;
       const std::size_t sketch_bytes =
           groups * (sizeof(DraftSketchGroup) + 1) +
-          std::size_t{prefix_rows} * sizeof(float) + 2 * sizeof(std::uint32_t);
+          std::size_t{prefix_rows} * sizeof(float) +
+          kDraftSketchCounters * sizeof(std::uint32_t);
       if (hipMalloc(&sketch, sketch_bytes) != hipSuccess)
         return fail("device allocation failed for the draft head sketch");
       allocations_.push_back(sketch);
@@ -1052,10 +1053,13 @@ bool DeviceModel::SetDraftVocab(
           reinterpret_cast<float*>(codes + groups * sizeof(DraftSketchGroup));
       auto* counters =
           reinterpret_cast<std::uint32_t*>(row_scales + prefix_rows);
-      auto* scales = reinterpret_cast<std::uint8_t*>(counters + 2);
+      auto* scales =
+          reinterpret_cast<std::uint8_t*>(counters + kDraftSketchCounters);
       SketchQ4K(q4k, codes, scales, row_scales, prefix_rows, head.cols,
                 nullptr);
-      if (hipMemsetAsync(counters, 0, 2 * sizeof(std::uint32_t), nullptr) !=
+      if (hipMemsetAsync(counters, 0,
+                         kDraftSketchCounters * sizeof(std::uint32_t),
+                         nullptr) !=
               hipSuccess ||
           hipStreamSynchronize(nullptr) != hipSuccess)
         return fail("draft head sketch failed");

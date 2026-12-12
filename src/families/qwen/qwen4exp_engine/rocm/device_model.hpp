@@ -183,6 +183,9 @@ public:
   /// A two-bit sketch of a Q4_K draft_output() (SketchQ4K, 2.25 bits per
   /// weight) and the two device counters its greedy draft head uses; null
   /// without one. It halves the bytes a greedy draft step's head reads.
+  /// Sketch counter words: the one-row sketch's maximum and exit count,
+  /// then the batched sketch's eight maxima and exit count.
+  static constexpr std::size_t kDraftSketchCounters = 11;
   struct DraftSketch {
     const void* codes{nullptr};
     const void* scales{nullptr};

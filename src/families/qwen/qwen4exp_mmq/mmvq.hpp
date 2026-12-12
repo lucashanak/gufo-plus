@@ -29,6 +29,15 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
 // The Q4_K draft head through its two-bit sketch: sketch logits for every
 // row, then mul_mat_vec_q4k_dense<1>'s logit for each row within `margin`
 // of the largest sketch logit. counters: two zeroed words, zero again after.
+/// Token rows the batched sketch takes at once; its counters follow the
+/// single-row sketch's two words: kSketchRowsTokens maxima, then one exit
+/// count.
+inline constexpr int kSketchRowsTokens = 8;
+void mul_mat_vec_q4k_sketch_rows_dispatch(
+    const void* codes, const void* scales, const float* row_scales,
+    const void* weights, const block_q8_1* input, float* output,
+    int output_stride, uint32_t* counters, int k, int rows, int tokens,
+    float margin, hipStream_t stream);
 void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
                                      const float* row_scales,
                                      const void* weights,
