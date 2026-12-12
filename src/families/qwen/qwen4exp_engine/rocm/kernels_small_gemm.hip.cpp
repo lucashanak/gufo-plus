@@ -93,13 +93,13 @@ void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
                      dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
 }
 
-/// Token rows per column of a grouped launch over more than eight rows. Every
-/// group width gives each token the same products in the same order
+/// Token rows per column of a whole-pass launch over eight or more rows.
+/// Every group width gives each token the same products in the same order
 /// (SmallGemmRow); it only sets how many waves share a weight row's loads.
-unsigned SmallGemmGroupRows(std::uint32_t m) {
-  (void)m;
-  return 8;
-}
+/// Projections under 512 rows (router 257, GDN alpha/beta 64) fill too few
+/// blocks with eight-row groups: two-row groups ran them 6-30 % faster at
+/// 16-24 rows, cold; wide ones keep eight (PLE key 8192: 0.43 against 0.61 ms).
+unsigned SmallGemmGroupRows(std::uint32_t m) { return m < 512 ? 2 : 8; }
 
 template<WeightType type, unsigned group, bool whole>
 void LaunchSmallGemmGroups(const void* w, const float* x, float* out,
@@ -144,8 +144,7 @@ void SmallGemmForType(const void* w, const float* x, float* out,
                       hipStream_t stream, unsigned group = 0) {
   if (tokens > 8) {
     const auto consumed = SmallGemmGroups<type, false>(
-        w, x, out, tokens, m, k, group != 0 ? group : SmallGemmGroupRows(m),
-        stream);
+        w, x, out, tokens, m, k, group != 0 ? group : 8, stream);
     x += std::size_t{consumed} * k;
     out += std::size_t{consumed} * m;
     tokens -= consumed;
