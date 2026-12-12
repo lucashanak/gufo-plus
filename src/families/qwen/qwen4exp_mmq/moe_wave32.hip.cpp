@@ -231,13 +231,16 @@ __launch_bounds__(32) static __global__ void mul_mat_vec_moe_batch_split_multi_w
 // experts of one row. Each (row, token) output takes vec_dot_q5_K_q8_1 over
 // the lane's blocks and one 32-lane reduction, as mul_mat_vec_moe_grouped
 // does for up to eight rows, so a row's result does not depend on the batch.
-__launch_bounds__(32) static __global__ void
-    mul_mat_vec_moe_batch_split_single_q5k_w32(
+// As there, gate and up run in separate waves of one block (kRows rows each)
+// and meet in LDS: on gfx1151 that reads the weights ~7 % faster than one
+// wave computing both (22 rows over 88 experts: 692 -> 650 us).
+template<int kRows>
+__launch_bounds__(64) static __global__ void
+    mul_mat_vec_moe_batch_split_single_q5k(
         const void* __restrict__ gate, const void* __restrict__ up,
         const block_q8_1* __restrict__ input,
         const int32_t* __restrict__ storage, float* __restrict__ output, int k,
         int rows, int n_tokens, int experts_used, int input_stride) {
-  constexpr int kRows = 4;
   const int count = storage[1];
   if (blockIdx.y >= count)
     return;
@@ -247,17 +250,19 @@ __launch_bounds__(32) static __global__ void
   constexpr int qi = QI5_K;
   constexpr int vdr = VDR_Q5_K_Q8_1_MMVQ;
   constexpr int blocks_per_iter = vdr * 32 / qi;
-  const int lane = threadIdx.x;
+  const int lane = threadIdx.x % 32;
+  const bool is_up = threadIdx.x >= 32;
+  const void* weights = is_up ? up : gate;
   const int row0 = blockIdx.x * kRows;
   const int blocks_per_row = k / qk;
   const int kqs = vdr * (lane % (qi / vdr));
+  __shared__ float up_values[kRows];
   for (int anchor = blockIdx.y; anchor < count; anchor += gridDim.y) {
     const auto& group = groups[anchor];
     const int expert = group.expert;
     const int token = group.token[0];
     const uint32_t mask = group.slots[0];
-    float sum_g[kRows] = {};
-    float sum_u[kRows] = {};
+    float sum[kRows] = {};
     for (int kb = lane / (qi / vdr); kb < blocks_per_row;
          kb += blocks_per_iter) {
       const auto* x = input + token * input_stride + kb * (qk / QK8_1);
@@ -265,31 +270,43 @@ __launch_bounds__(32) static __global__ void
       for (int r = 0; r < kRows; ++r) {
         const int blk =
             (expert * rows + min(row0 + r, rows - 1)) * blocks_per_row + kb;
-        sum_g[r] = Q5MoeFragment(gate, blk, kqs).Accumulate(sum_g[r], x, kqs);
-        sum_u[r] = Q5MoeFragment(up, blk, kqs).Accumulate(sum_u[r], x, kqs);
+        sum[r] = Q5MoeFragment(weights, blk, kqs).Accumulate(sum[r], x, kqs);
       }
     }
+    float red[kRows];
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      const float rg = warp_reduce_sum<32>(sum_g[r]);
-      const float ru = warp_reduce_sum<32>(sum_u[r]);
-      if (lane == r && row0 + r < rows) {
-        const float g = isfinite(rg) ? rg : 0.0f;
-        const float u = isfinite(ru) ? ru : 0.0f;
-        const float val = (g * (1.0f / (1.0f + __expf(-g)))) * u;
-        uint32_t bits = mask;
-        while (bits) {
-          const int slot = __ffs(static_cast<int>(bits)) - 1;
-          output[(token * experts_used + slot) * rows + row0 + r] = val;
-          bits &= bits - 1;
+    for (int r = 0; r < kRows; ++r)
+      red[r] = warp_reduce_sum<32>(sum[r]);
+    if (is_up && lane < kRows) {
+#pragma unroll
+      for (int r = 0; r < kRows; ++r)
+        if (lane == r)
+          up_values[r] = isfinite(red[r]) ? red[r] : 0.0f;
+    }
+    __syncthreads();
+    if (!is_up) {
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        if (lane == r && row0 + r < rows) {
+          const float g = isfinite(red[r]) ? red[r] : 0.0f;
+          const float u = up_values[r];
+          const float val = (g * (1.0f / (1.0f + __expf(-g)))) * u;
+          uint32_t bits = mask;
+          while (bits) {
+            const int slot = __ffs(static_cast<int>(bits)) - 1;
+            output[(token * experts_used + slot) * rows + row0 + r] = val;
+            bits &= bits - 1;
+          }
         }
       }
     }
+    __syncthreads();
   }
 }
 
-__launch_bounds__(32) static __global__ void
-    mul_mat_vec_moe_batch_split_multi_q5k_w32(
+template<int kRows>
+__launch_bounds__(64) static __global__ void
+    mul_mat_vec_moe_batch_split_multi_q5k(
         const void* __restrict__ gate, const void* __restrict__ up,
         const block_q8_1* __restrict__ input,
         const int32_t* __restrict__ storage, float* __restrict__ output, int k,
@@ -303,16 +320,19 @@ __launch_bounds__(32) static __global__ void
   constexpr int qi = QI5_K;
   constexpr int vdr = VDR_Q5_K_Q8_1_MMVQ;
   constexpr int blocks_per_iter = vdr * 32 / qi;
-  const int lane = threadIdx.x;
-  const int row = blockIdx.x;
+  const int lane = threadIdx.x % 32;
+  const bool is_up = threadIdx.x >= 32;
+  const void* weights = is_up ? up : gate;
+  const int row0 = blockIdx.x * kRows;
   const int blocks_per_row = k / qk;
   const int kqs = vdr * (lane % (qi / vdr));
+  __shared__ float up_values[tokens][kRows];
   for (int anchor = blockIdx.y; anchor < count; anchor += gridDim.y) {
     const auto& group = groups[anchor];
     const int expert = group.expert;
     if (expert < 0) {
-      if (expert == -2 && lane == 0)
-        output[group.anchor * rows + row] = 0.0f;
+      if (expert == -2 && threadIdx.x < kRows && row0 + threadIdx.x < rows)
+        output[group.anchor * rows + row0 + threadIdx.x] = 0.0f;
       continue;
     }
     int tok[tokens];
@@ -325,40 +345,58 @@ __launch_bounds__(32) static __global__ void
       if (slots[t] != 0)
         ++ntok;
     }
-    float sum_g[tokens] = {};
-    float sum_u[tokens] = {};
+    float sum[tokens][kRows] = {};
     for (int kb = lane / (qi / vdr); kb < blocks_per_row;
          kb += blocks_per_iter) {
-      const int blk = (expert * rows + row) * blocks_per_row + kb;
-      const Q5MoeFragment wg(gate, blk, kqs);
-      const Q5MoeFragment wu(up, blk, kqs);
 #pragma unroll
-      for (int t = 0; t < tokens; ++t) {
-        if (t >= ntok)
-          break;
-        const auto* x = input + tok[t] * input_stride + kb * (qk / QK8_1);
-        sum_g[t] = wg.Accumulate(sum_g[t], x, kqs);
-        sum_u[t] = wu.Accumulate(sum_u[t], x, kqs);
+      for (int r = 0; r < kRows; ++r) {
+        const int blk =
+            (expert * rows + min(row0 + r, rows - 1)) * blocks_per_row + kb;
+        const Q5MoeFragment w(weights, blk, kqs);
+#pragma unroll
+        for (int t = 0; t < tokens; ++t) {
+          if (t >= ntok)
+            break;
+          const auto* x = input + tok[t] * input_stride + kb * (qk / QK8_1);
+          sum[t][r] = w.Accumulate(sum[t][r], x, kqs);
+        }
       }
     }
 #pragma unroll
     for (int t = 0; t < tokens; ++t) {
       if (t >= ntok)
         break;
-      const float rg = warp_reduce_sum<32>(sum_g[t]);
-      const float ru = warp_reduce_sum<32>(sum_u[t]);
-      if (lane == 0) {
-        const float g = isfinite(rg) ? rg : 0.0f;
-        const float u = isfinite(ru) ? ru : 0.0f;
-        const float val = (g * (1.0f / (1.0f + __expf(-g)))) * u;
-        uint32_t bits = slots[t];
-        while (bits) {
-          const int slot = __ffs(static_cast<int>(bits)) - 1;
-          output[(tok[t] * experts_used + slot) * rows + row] = val;
-          bits &= bits - 1;
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const float red = warp_reduce_sum<32>(sum[t][r]);
+        sum[t][r] = isfinite(red) ? red : 0.0f;
+        if (is_up && lane == 0)
+          up_values[t][r] = sum[t][r];
+      }
+    }
+    __syncthreads();
+    if (!is_up) {
+#pragma unroll
+      for (int t = 0; t < tokens; ++t) {
+        if (t >= ntok)
+          break;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          if (lane == r && row0 + r < rows) {
+            const float g = sum[t][r];
+            const float u = up_values[t][r];
+            const float val = (g * (1.0f / (1.0f + __expf(-g)))) * u;
+            uint32_t bits = slots[t];
+            while (bits) {
+              const int slot = __ffs(static_cast<int>(bits)) - 1;
+              output[(tok[t] * experts_used + slot) * rows + row0 + r] = val;
+              bits &= bits - 1;
+            }
+          }
         }
       }
     }
+    __syncthreads();
   }
 }
 
@@ -372,11 +410,14 @@ void mul_mat_vec_moe_batch_wave32_split(const void* gate, const void* up,
   const int multi_y = min(64, max(1, total_slots / 2));
   const int single_y = min(256, total_slots);
   if (q5k) {
-    mul_mat_vec_moe_batch_split_multi_q5k_w32<<<dim3(rows, multi_y), 32, 0,
-                                                stream>>>(
-        gate, up, input, storage, output, k, rows, experts_used, input_stride);
-    mul_mat_vec_moe_batch_split_single_q5k_w32
-        <<<dim3((rows + 3) / 4, single_y), 32, 0, stream>>>(
+    constexpr int kQ5Rows = 2;
+    const int q5_blocks = (rows + kQ5Rows - 1) / kQ5Rows;
+    mul_mat_vec_moe_batch_split_multi_q5k<kQ5Rows>
+        <<<dim3(q5_blocks, multi_y), 64, 0, stream>>>(
+            gate, up, input, storage, output, k, rows, experts_used,
+            input_stride);
+    mul_mat_vec_moe_batch_split_single_q5k<kQ5Rows>
+        <<<dim3(q5_blocks, single_y), 64, 0, stream>>>(
             gate, up, input, storage, output, k, rows, tokens, experts_used,
             input_stride);
     return;
