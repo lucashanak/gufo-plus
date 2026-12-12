@@ -1029,11 +1029,8 @@ private:
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error_msg) const;
-  /// defer_epilogue: the vector route may leave its epilogue to the
-  /// CombineBatch that follows (moe_batch_pending_).
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
-                std::uint32_t rows, std::string* error,
-                bool defer_epilogue = false) const;
+                std::uint32_t rows, std::string* error) const;
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
     return requested && !model_->draft_output().empty() &&
@@ -1546,9 +1543,6 @@ private:
   mutable bool moe_defer_ok_{false};
   /// Set by MoeEpilogueRows when it left the F32 epilogue to Combine.
   mutable bool moe_vec_pending_{false};
-  /// Batched passes (MoeBatch): the vector route's epilogue operands, left
-  /// for the CombineBatch that follows to read in its own pass.
-  mutable HcMoeOperands moe_batch_pending_{};
   /// Set before an attention-side combine whose FFN combine fuses the MoE
   /// epilogue: that combine may then leave its residual update to the next
   /// one (res_deferred_), which reads s_.block_out and s_.hc_defer_w.

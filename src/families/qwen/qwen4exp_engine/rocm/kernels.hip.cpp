@@ -316,13 +316,12 @@ struct InjectParts {
 /// `XnT` is float for the reference route and __half for the F16 mixer
 /// input route; a non-null `xn_q8` also receives the norm quantized into
 /// the tiled Q8 layout (hidden % 32 == 0) for the W8A8 down projection.
-template<typename XnT, bool kMoe = false>
+template<typename XnT>
 __global__ void HcCombineKernel(float* res, const float* block_out,
                                 const float* inject, std::uint32_t inject_parts,
                                 const float* gamma, XnT* xn, void* xn_q8,
                                 std::uint32_t hidden, std::uint32_t streams,
-                                float eps, void* xn_q8_1,
-                                HcMoeOperands moe = {}) {
+                                float eps, void* xn_q8_1) {
   __shared__ float shared[32];
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t s = blockIdx.y;
@@ -350,14 +349,7 @@ __global__ void HcCombineKernel(float* res, const float* block_out,
       const std::uint32_t i = threadIdx.x + c * blockDim.x;
       const std::uint32_t k = i < hidden ? i : hidden - 1;
       r[c] = dst[k];
-      if constexpr (kMoe) {
-        // The MoE layer's output, as MoeEpilogueKernel stores it.
-        b[c] = MoeEpilogueElement(moe.expert_out, moe.weights, moe.shared,
-                                  moe.gate, moe.gate_stride, moe.k, hidden, t,
-                                  k);
-      } else {
-        b[c] = src[k];
-      }
+      b[c] = src[k];
       gv[c] = gamma != nullptr ? g[k] : 0.0f;
     }
     const float w =
@@ -397,14 +389,7 @@ __global__ void HcCombineKernel(float* res, const float* block_out,
                                   static_cast<float>(streams));
   float ss = 0.0f;
   for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    float b;
-    if constexpr (kMoe) {
-      b = MoeEpilogueElement(moe.expert_out, moe.weights, moe.shared, moe.gate,
-                             moe.gate_stride, moe.k, hidden, t, i);
-    } else {
-      b = src[i];
-    }
-    const float v = dst[i] + b * w;
+    const float v = dst[i] + src[i] * w;
     dst[i] = v;
     ss += v * v;
   }
@@ -1303,26 +1288,11 @@ void HcCombine(float* res, const float* block_out, const float* inject,
                std::uint32_t inject_parts, const float* gamma, float* xn,
                std::uint32_t n_tokens, std::uint32_t hidden,
                std::uint32_t streams, float eps, hipStream_t stream,
-               bool decode, const HcMoeOperands* moe) {
+               bool decode) {
   // One block per token wants a batch: a decode step keeps the
   // one-block-per-stream kernel's parallelism.
-  const bool vec4 = !decode && n_tokens >= 16 && streams == 4 &&
-                    hidden % 128 == 0 && hidden <= kMaxKnownHidden;
-  if (moe != nullptr && !vec4 && moe->k <= kMoeEpilogueMaxSlots) {
-    hipLaunchKernelGGL((HcCombineKernel<float, true>), dim3(n_tokens, streams),
-                       dim3(kThreads), 0, stream, res, block_out, inject,
-                       inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                       nullptr, *moe);
-    return;
-  }
-  if (moe != nullptr) {
-    // The per-token kernel keeps its own operand: block_out is the buffer
-    // the deferred epilogue would have written.
-    MoeEpilogue(moe->expert_out, moe->weights, moe->shared, moe->gate,
-                moe->gate_stride, const_cast<float*>(block_out), n_tokens,
-                moe->k, hidden, stream);
-  }
-  if (vec4) {
+  if (!decode && n_tokens >= 16 && streams == 4 && hidden % 128 == 0 &&
+      hidden <= kMaxKnownHidden) {
     hipLaunchKernelGGL(HcCombineVec4Kernel<float>, dim3(n_tokens),
                        dim3(kThreads), 0, stream, res, block_out, inject,
                        inject_parts, gamma, xn, nullptr, hidden, eps, nullptr);
@@ -1331,33 +1301,20 @@ void HcCombine(float* res, const float* block_out, const float* inject,
   hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
                      dim3(kThreads), 0, stream, res, block_out, inject,
                      inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                     nullptr, HcMoeOperands{});
+                     nullptr);
 }
 
 bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
                    std::uint32_t inject_parts, const float* gamma, float* xn,
                    void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
-                   std::uint32_t streams, float eps, hipStream_t stream,
-                   const HcMoeOperands* moe) {
+                   std::uint32_t streams, float eps, hipStream_t stream) {
   if (gamma == nullptr || hidden % 32 != 0) {
     return false;
-  }
-  if (moe != nullptr && moe->k <= kMoeEpilogueMaxSlots) {
-    hipLaunchKernelGGL((HcCombineKernel<float, true>), dim3(n_tokens, streams),
-                       dim3(kThreads), 0, stream, res, block_out, inject,
-                       inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                       xn_q8, *moe);
-    return true;
-  }
-  if (moe != nullptr) {
-    MoeEpilogue(moe->expert_out, moe->weights, moe->shared, moe->gate,
-                moe->gate_stride, const_cast<float*>(block_out), n_tokens,
-                moe->k, hidden, stream);
   }
   hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
                      dim3(kThreads), 0, stream, res, block_out, inject,
                      inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                     xn_q8, HcMoeOperands{});
+                     xn_q8);
   return true;
 }
 
@@ -1751,7 +1708,7 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
   hipLaunchKernelGGL(HcCombineKernel<__half>, dim3(n_tokens, streams),
                      dim3(kThreads), 0, stream, res, block_out, inject,
                      inject_parts, gamma, xn, xn_q8, hidden, streams, eps,
-                     nullptr, HcMoeOperands{});
+                     nullptr);
   return false;
 }
 

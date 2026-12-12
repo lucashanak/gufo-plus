@@ -306,66 +306,6 @@ int main() {
         }
       }
     }
-    // Batched passes leave the F32 epilogue to the combine that follows
-    // (CombineBatch): every route must give the residual, norm and Q8_1
-    // bytes of MoeEpilogue followed by the plain combine.
-    {
-      const q::HcMoeOperands moe{d_expert.get(), d_weights.get(),
-                                 d_shared.get(), d_gate.get(), kGateStride,
-                                 kSlots};
-      HipBuffer<float> d_res_a(kResidual);
-      HipBuffer<float> d_res_b(kResidual);
-      HipBuffer<float> d_xn_a(kResidual);
-      HipBuffer<float> d_xn_b(kResidual);
-      HipBuffer<float> d_block(kOut);
-      const std::size_t q8_bytes = std::size_t{kTokens} * 4 * kHidden / 32 * 36;
-      HipBuffer<std::uint8_t> d_q8_a(q8_bytes);
-      HipBuffer<std::uint8_t> d_q8_b(q8_bytes);
-      const auto block_noise = MakeValues(kOut, 0x5150U, 9.0F);
-      for (const std::uint32_t tokens : {1U, 3U, 8U, 13U, 24U, kTokens}) {
-        // route 0: HcCombineQ8_1; 1: HcCombine decode with a norm; 2: no
-        // norm; 3: HcCombine's per-token batch kernel (epilogue kept apart).
-        for (unsigned route = 0; route < 4; ++route) {
-          Upload(&d_res_a, residual);
-          Upload(&d_res_b, residual);
-          for (auto* b : {&d_xn_a, &d_xn_b})
-            CheckHip(hipMemset(b->get(), 0, b->bytes()), "clear xn");
-          for (auto* b : {&d_q8_a, &d_q8_b})
-            CheckHip(hipMemset(b->get(), 0, b->bytes()), "clear q8");
-          float* gamma = route == 2 ? nullptr : d_gamma.get();
-          const auto combine = [&](float* res, float* xn, void* q8,
-                                   const q::HcMoeOperands* m) {
-            if (route == 0) {
-              if (!q::HcCombineQ8_1(res, d_block.get(), d_inject.get(), parts,
-                                    gamma, xn, q8, tokens, kHidden, 4, 1e-6F,
-                                    nullptr, m))
-                throw std::runtime_error("Q8_1 combine rejected");
-              return;
-            }
-            q::HcCombine(res, d_block.get(), d_inject.get(), parts, gamma, xn,
-                         tokens, kHidden, 4, 1e-6F, nullptr, route != 3, m);
-          };
-          q::MoeEpilogue(d_expert.get(), d_weights.get(), d_shared.get(),
-                         d_gate.get(), kGateStride, d_block.get(), tokens,
-                         kSlots, kHidden, nullptr);
-          combine(d_res_a.get(), d_xn_a.get(), d_q8_a.get(), nullptr);
-          // The fused combine must not read what block_out holds.
-          Upload(&d_block, block_noise);
-          combine(d_res_b.get(), d_xn_b.get(), d_q8_b.get(), &moe);
-          CheckHip(hipDeviceSynchronize(), "MoE combine synchronization");
-          const std::string where = " (tokens " + std::to_string(tokens) +
-                                    ", route " + std::to_string(route) + ")";
-          if (Download(&d_res_a, kResidual) != Download(&d_res_b, kResidual))
-            throw std::runtime_error("MoE combine changed the residual" +
-                                     where);
-          if (Download(&d_xn_a, kResidual) != Download(&d_xn_b, kResidual))
-            throw std::runtime_error("MoE combine changed the norm" + where);
-          if (Download(&d_q8_a, q8_bytes) != Download(&d_q8_b, q8_bytes))
-            throw std::runtime_error("MoE combine changed Q8_1 bytes" + where);
-        }
-      }
-      std::cout << "Batched combine with the MoE epilogue: same bytes\n";
-    }
     return worst == 0.0 ? 0 : 1;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

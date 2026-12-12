@@ -243,14 +243,11 @@ void Executor::CombineBatch(float* res, const float* gamma,
   const auto& c = config();
   DropReadyQ8();
   q8t_src_ = nullptr;
-  // MoeBatch's deferred epilogue, read in this combine's own pass.
-  const HcMoeOperands moe = std::exchange(moe_batch_pending_, {});
-  const HcMoeOperands* moe_in = moe.expert_out != nullptr ? &moe : nullptr;
   if (gamma != nullptr && UnpaddedQ8(c.HcDim())) {
     if (rows <= kDecodeRows &&
         HcCombineQ8_1(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn,
                       s_.xn_q8_1, rows, c.hidden_size, c.hc_count, c.rms_eps,
-                      stream_, moe_in)) {
+                      stream_)) {
       xn_q8_ready_ = {s_.xn, s_.xn_q8_1, rows, c.HcDim()};
       return;
     }
@@ -260,7 +257,7 @@ void Executor::CombineBatch(float* res, const float* gamma,
             Q8TiledBytes(scratch_rows_, model_->max_q8_cols()) &&
         HcCombineQ8_1(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn,
                       s_.x_q8t, rows, c.hidden_size, c.hc_count, c.rms_eps,
-                      stream_, moe_in)) {
+                      stream_)) {
       q8t_src_ = s_.xn;
       q8t_rows_ = rows;
       q8t_cols_ = c.HcDim();
@@ -268,7 +265,7 @@ void Executor::CombineBatch(float* res, const float* gamma,
     }
   }
   HcCombine(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn, rows,
-            c.hidden_size, c.hc_count, c.rms_eps, stream_, true, moe_in);
+            c.hidden_size, c.hc_count, c.rms_eps, stream_, true);
 }
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
@@ -562,6 +559,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   return true;
 }
 
+// GUFO_Q4_NO_BATCH_HC_DOWN_ONCE=1 keeps the HC down projection in 8-row
+// launches.
 static bool BatchHcDownOnce() {
   static const bool on = [] {
     const char* v = std::getenv("GUFO_Q4_NO_BATCH_HC_DOWN_ONCE");
@@ -570,17 +569,8 @@ static bool BatchHcDownOnce() {
   return on;
 }
 
-static bool BatchMoeEpilogueInCombine() {
-  static const bool on = [] {
-    const char* v = std::getenv("GUFO_Q4_NO_BATCH_MOE_IN_COMBINE");
-    return v == nullptr || v[0] != '1';
-  }();
-  return on;
-}
-
 // GUFO_Q4_NO_BATCH_SKETCH=1 keeps batched greedy rounds on the dense
 // prefix head (A/B against the sketch).
-
 static bool BatchGdnQ8() {
   static const bool on = [] {
     const char* v = std::getenv("GUFO_Q4_NO_BATCH_GDN_Q8");
@@ -1005,8 +995,7 @@ bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
 }
 
 bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
-                        std::uint32_t rows, std::string* error,
-                        bool defer_epilogue) const {
+                        std::uint32_t rows, std::string* error) const {
   if (rows <= kDecodeRows)
     return Moe(l, x, out, rows, error);
   const auto& c = config();
@@ -1139,15 +1128,6 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
       return Fail(error, "batched routed vector projection failed");
     if (!JoinSide(error))
       return false;
-    if (defer_epilogue && !reduce_output_hook_ && out == base.block_out &&
-        c.num_experts_used <= kHcMoeMaxSlots) {
-      // The CombineBatch that follows computes these rows in its own pass
-      // (the same floats; nothing else reads block_out in between).
-      moe_batch_pending_ = {base.down_e, base.weights, base.shexp_out,
-                            base.router + c.num_experts, c.num_experts + 1,
-                            c.num_experts_used};
-      return true;
-    }
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, stream_);
@@ -1784,9 +1764,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         error))
           return false;
       }
-      moe_batch_pending_ = {};
-      if (!MoeBatch(l, base.mixed, base.block_out, rows, error,
-                    BatchMoeEpilogueInCombine()))
+      if (!MoeBatch(l, base.mixed, base.block_out, rows, error))
         return false;
       const float* next_norm =
           il + 1 < c.num_layers
