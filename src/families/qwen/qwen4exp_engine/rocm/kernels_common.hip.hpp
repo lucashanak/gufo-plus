@@ -129,6 +129,38 @@ __device__ __forceinline__ float XorLane(float v, int offset) {
   return __builtin_bit_cast(float, XorLane(__builtin_bit_cast(int, v), offset));
 }
 
+inline constexpr std::uint32_t kMoeEpilogueMaxSlots = 16;
+
+/// The MoE epilogue's output element i of token t (MoeEpilogueKernel, and
+/// HcCombineKernel when it takes the epilogue in, at most 16 slots): every
+/// read issued before the first product, the slot sum from zero in slot
+/// order, then the gated shared expert.
+__device__ __forceinline__ float MoeEpilogueElement(
+    const float* expert_out, const float* weights, const float* shared_out,
+    const float* gate, std::uint32_t gate_stride, std::uint32_t k,
+    std::uint32_t dim, std::uint32_t t, std::uint32_t i) {
+  constexpr std::uint32_t kMaxSlots = kMoeEpilogueMaxSlots;
+  const float* rows = expert_out + static_cast<std::size_t>(t) * k * dim + i;
+  float w[kMaxSlots];
+  float v[kMaxSlots];
+#pragma unroll
+  for (std::uint32_t s = 0; s < kMaxSlots; ++s) {
+    w[s] = s < k ? weights[t * k + s] : 0.0f;
+    v[s] = s < k ? rows[static_cast<std::size_t>(s) * dim] : 0.0f;
+  }
+  const std::size_t idx = static_cast<std::size_t>(t) * dim + i;
+  const float sh = shared_out[idx];
+  const float g = gate[static_cast<std::size_t>(t) * gate_stride];
+  float acc = Materialize(0.0f);
+#pragma unroll
+  for (std::uint32_t s = 0; s < kMaxSlots; ++s) {
+    if (s < k) {
+      acc = Materialize(acc + w[s] * v[s]);
+    }
+  }
+  return acc + SigmoidF(g) * sh;
+}
+
 /// mmq's quantize_q8_1 for element `i` of contiguous rows (row width a
 /// multiple of 32), byte for byte: lane i % 32 of an aligned 32-lane group
 /// holds element i, and all 32 lanes call this together. A producer that

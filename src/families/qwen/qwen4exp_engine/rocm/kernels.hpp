@@ -162,11 +162,23 @@ void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
 /// updated residual into `xn`.
 /// `inject` is [t][s][inject_parts] partial sums (1 part for a plain GEMM).
 /// Concatenated decode requests retain scalar reduction with `decode=true`.
+/// MoeEpilogue's operands (at most 16 slots) for a combine that reads the
+/// MoE layer's output from them instead of `block_out`: the same floats
+/// MoeEpilogueKernel would have stored there.
+inline constexpr std::uint32_t kHcMoeMaxSlots = 16;
+struct HcMoeOperands {
+  const float* expert_out{nullptr};  ///< F32 slot rows [t][k][hidden]
+  const float* weights{nullptr};     ///< [t][k]
+  const float* shared{nullptr};      ///< [t][hidden]
+  const float* gate{nullptr};        ///< per token, gate_stride apart
+  std::uint32_t gate_stride{0};
+  std::uint32_t k{0};
+};
 void HcCombine(float* res, const float* block_out, const float* inject,
                std::uint32_t inject_parts, const float* gamma, float* xn,
                std::uint32_t n_tokens, std::uint32_t hidden,
                std::uint32_t streams, float eps, hipStream_t stream,
-               bool decode = false);
+               bool decode = false, const HcMoeOperands* moe = nullptr);
 /// The one-block-per-stream HcCombine that also writes xn's Q8_1 rows (as
 /// qwen4exp_mmq_quantize_q8_1 would) to `xn_q8` for a small-batch mixer down
 /// projection. False, with nothing launched, without `gamma` or unless
@@ -174,7 +186,8 @@ void HcCombine(float* res, const float* block_out, const float* inject,
 bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
                    std::uint32_t inject_parts, const float* gamma, float* xn,
                    void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
-                   std::uint32_t streams, float eps, hipStream_t stream);
+                   std::uint32_t streams, float eps, hipStream_t stream,
+                   const HcMoeOperands* moe = nullptr);
 /// HcMixQ8Fused, the fused decode mixer (HcFusedMix), is a Qwen4expOps entry.
 /// HcCombine writing the normalized output as F16, the width the next
 /// mixer's projection and epilogue consume on the F16 mixer input route.
