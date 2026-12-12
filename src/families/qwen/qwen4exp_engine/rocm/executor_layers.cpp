@@ -1029,7 +1029,7 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                                 std::size_t{n} * c.PleEmbeddingDim() *
                                     sizeof(float),
                                 hipMemcpyDeviceToDevice, stream_),
-                 error_msg))
+                 "PLE embedding copy", error_msg))
         return false;
       emb_rows = ple_emb_dev_;
     }
