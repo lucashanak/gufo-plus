@@ -684,7 +684,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   const auto& sketch = model_->draft_sketch();
   const bool sketch_rows =
       subset_rows != 0 && subset_rows <= kDecodeRows && sketch.codes != nullptr &&
-      prefix_head.type == GgmlType::kQ4_K &&
+      prefix_head.type == core::GgmlType::kQ4_K &&
       prefix_head.format_state == nullptr && BatchSketch() && [&] {
         for (std::uint32_t i = 0; i < n; ++i)
           if (slot[i] < subset_rows && items[i].output.candidates != nullptr)

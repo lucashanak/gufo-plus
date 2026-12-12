@@ -959,12 +959,6 @@ private:
            bool embeddings_ready = false,
            std::span<PrefillCheckpoint* const> checkpoints = {},
            bool projected = false) const;
-  /// A decode batch's PLE projections, norms and gate over all `rows` at
-  /// once (Ple with `projected` then runs each session's convolution). Only
-  /// where each segment's Ple would take SmallGemm's whole-pass route, whose
-  /// per-row arithmetic is the same at any width; false launches nothing.
-  [[nodiscard]] bool PleProjectRows(const DeviceLayer& l, const Scratch& base,
-                                    std::uint32_t rows) const;
   /// The LinearAttention stage (stages_); DefaultLinearAttention is its
   /// GGUF default.
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
@@ -1368,6 +1362,12 @@ private:
   /// for layer `il` over the batch's rows of `base`.
   bool AllocateBatchAttention(std::string* error_msg) const;
   [[nodiscard]] bool BatchAttentionLayer(const DeviceLayer& l) const;
+  /// A decode batch's PLE projections, norms and gate over all `rows` at
+  /// once (Ple with `projected` then runs each session's convolution). Only
+  /// where each segment's Ple would take SmallGemm's whole-pass route, whose
+  /// per-row arithmetic is the same at any width; false launches nothing.
+  [[nodiscard]] bool PleProjectRows(const DeviceLayer& l, const Scratch& base,
+                                    std::uint32_t rows) const;
   void BatchAttention(const DeviceLayer& l, std::uint32_t il,
                       const Scratch& base, std::uint32_t rows,
                       std::uint32_t sessions, std::uint32_t pool_grid,
