@@ -258,10 +258,10 @@ void RunDenseSweep(const std::vector<std::uint32_t>& batches, int reps) {
   CheckHip(hipFree(evict_dst), "hipFree");
 }
 
-/// The `head` mode: the C8 draft round's prefix head (98,304 Q4_K rows of
+/// The `sketch` mode: the C8 draft round's prefix head (98,304 Q4_K rows of
 /// K = 2048) for 1-8 greedy rows: the dense Q4_K kernel against the batched
 /// two-bit sketch with exact rescoring near each row's maximum, cold.
-void RunHeadSweep(int reps) {
+void RunSketchSweep(int reps) {
   constexpr std::uint32_t kRows = 98304, kCols = 2048, kBlocks = kCols / 32;
   constexpr float kMargin = 10.0F;
   std::uint32_t seed = 11U;
@@ -486,6 +486,10 @@ int main(int argc, char** argv) try {
   }
   if (argc > 3 && std::string(argv[3]) == "head") {
     RunHeadSweep(reps);
+    return 0;
+  }
+  if (argc > 3 && std::string(argv[3]) == "sketch") {
+    RunSketchSweep(reps);
     return 0;
   }
   if (argc > 3 && std::string(argv[3]) == "small") {
