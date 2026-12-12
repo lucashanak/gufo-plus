@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -126,28 +127,6 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
   if (Download(d_mask, mask.size()) != mask) {
     throw std::runtime_error("selection replay changed the mask");
   }
-  // An eager launch scores 32-query tiles against shared key panels; every
-  // score must equal the per-row kernel's bit for bit.
-  q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, kHeads,
-                  kDim, kRatio, kBudget, mask_words, max_blocks, nullptr,
-                  (start_pos + n_tokens) / kRatio);
-  {
-    const auto tiled =
-        Download(d_scores, static_cast<std::size_t>(n_tokens) * max_blocks);
-    for (std::uint32_t t = 0; t < n_tokens; ++t) {
-      const std::uint32_t complete = (start_pos + t + 1) / kRatio;
-      if (complete <= kBudget)
-        continue;
-      for (std::uint32_t b = 0; b < std::min(complete, max_blocks); ++b) {
-        const auto i = static_cast<std::size_t>(t) * max_blocks + b;
-        if (std::memcmp(&tiled[i], &scores[i], sizeof(float)) != 0)
-          throw std::runtime_error("tiled scores differ from per-row scores");
-      }
-    }
-  }
-  if (Download(d_mask, mask.size()) != mask) {
-    throw std::runtime_error("tiled selection changed the mask");
-  }
   // Reusing bounded score scratch must retain absolute query positions and
   // causal masks, including a ragged chunk and a different padded stride.
   constexpr std::uint32_t chunk = 31;
@@ -169,69 +148,106 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
   }
   CheckHip(hipFree(d_chunk_scores), "free chunk scores");
 
+  // Checks a selection: scores against FP64 (and, for the decode scorer,
+  // its exact F32 reduction), and the mask against the top-k contract on
+  // the GPU's own scores.
   double worst_score = 0.0;
   std::size_t mismatches = 0;
-  for (std::uint32_t t = 0; t < n_tokens; ++t) {
-    const std::uint32_t complete = (start_pos + t + 1) / kRatio;
-    const std::uint32_t* words =
-        mask.data() + static_cast<std::size_t>(t) * mask_words;
-    std::vector<bool> expect(max_blocks, false);
-    if (complete <= kBudget) {
-      // Below the budget every block is visible.
-      for (std::uint32_t w = 0; w < mask_words; ++w) {
-        mismatches += words[w] == 0xFFFFFFFFU ? 0 : 1;
-      }
-      continue;
-    }
-    // Reference scores in double; the GPU value must agree closely.
-    for (std::uint32_t b = 0; b < complete; ++b) {
-      // The large selection case checks every mask bit and samples score
-      // arithmetic already covered exhaustively by the smaller cases.
-      if (sample_scores && b % 1024 != 0 && b + 1 != complete)
-        continue;
-      double total = 0.0;
-      for (std::uint32_t h = 0; h < kHeads; ++h) {
-        double dot = 0.0;
-        for (std::uint32_t i = 0; i < kDim; ++i) {
-          const auto query =
-              qv[(static_cast<std::size_t>(t) * kHeads + h) * kDim + i];
-          const auto key =
-              __half2float(blocks_half[static_cast<std::size_t>(b) * kDim + i]);
-          dot += static_cast<double>(query) * key;
+  const auto verify = [&](const std::vector<std::uint32_t>& m,
+                          const std::vector<float>& sc, bool exact) {
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+      const std::uint32_t complete = (start_pos + t + 1) / kRatio;
+      const std::uint32_t* words =
+          m.data() + static_cast<std::size_t>(t) * mask_words;
+      std::vector<bool> expect(max_blocks, false);
+      if (complete <= kBudget) {
+        // Below the budget every block is visible.
+        for (std::uint32_t w = 0; w < mask_words; ++w) {
+          mismatches += words[w] == 0xFFFFFFFFU ? 0 : 1;
         }
-        total += std::max(dot, 0.0);
+        continue;
       }
-      const float got = scores[static_cast<std::size_t>(t) * max_blocks + b];
-      // The WMMA scorer sums in its own order; its split F16 queries keep
-      // about 22 bits, so the FP64 formula bounds the error.
-      const double err = std::abs(total - got) / std::max(1.0, total);
-      worst_score = std::max(worst_score, err);
-    }
-    // Selection contract on the GPU's own scores: the budget highest,
-    // blocks strictly above the threshold first, ties by lowest index.
-    std::vector<float> sorted(
-        scores.begin() + static_cast<std::size_t>(t) * max_blocks,
-        scores.begin() + static_cast<std::size_t>(t) * max_blocks + complete);
-    std::sort(sorted.begin(), sorted.end(), std::greater<float>());
-    const float threshold = sorted[kBudget - 1];
-    std::uint32_t remaining = kBudget;
-    for (std::uint32_t b = 0; b < complete; ++b) {
-      if (scores[static_cast<std::size_t>(t) * max_blocks + b] > threshold) {
-        expect[b] = true;
-        --remaining;
+      // Reference scores in double; the GPU value must agree closely.
+      for (std::uint32_t b = 0; b < complete; ++b) {
+        // The large selection case checks every mask bit and samples score
+        // arithmetic already covered exhaustively by the smaller cases.
+        if (sample_scores && b % 1024 != 0 && b + 1 != complete)
+          continue;
+        double total = 0.0;
+        float rounded_total = 0.0F;
+        for (std::uint32_t h = 0; h < kHeads; ++h) {
+          double dot = 0.0;
+          std::array<float, 32> partial{};
+          for (std::uint32_t i = 0; i < kDim; ++i) {
+            const auto query =
+                qv[(static_cast<std::size_t>(t) * kHeads + h) * kDim + i];
+            const auto key =
+                __half2float(blocks_half[static_cast<std::size_t>(b) * kDim + i]);
+            dot += static_cast<double>(query) * key;
+            partial[i % 32] = std::fma(query, key, partial[i % 32]);
+          }
+          total += std::max(dot, 0.0);
+          for (unsigned delta = 16; delta; delta >>= 1)
+            for (unsigned lane = 0; lane < delta; ++lane)
+              partial[lane] += partial[lane + delta];
+          rounded_total += std::max(partial[0], 0.0F);
+        }
+        const float got = sc[static_cast<std::size_t>(t) * max_blocks + b];
+        // A loose numerical tolerance cannot detect exchanges at the top-k
+        // boundary. Keep the established F32 reduction as well as the FP64
+        // formula check below when changing kernel layout.
+        if (exact && got != rounded_total)
+          throw std::runtime_error("selector changed the F32 reduction");
+        const double err = std::abs(total - got) / std::max(1.0, total);
+        worst_score = std::max(worst_score, err);
+      }
+      // Selection contract on the GPU's own scores: the budget highest,
+      // blocks strictly above the threshold first, ties by lowest index.
+      std::vector<float> sorted(
+          sc.begin() + static_cast<std::size_t>(t) * max_blocks,
+          sc.begin() + static_cast<std::size_t>(t) * max_blocks + complete);
+      std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+      const float threshold = sorted[kBudget - 1];
+      std::uint32_t remaining = kBudget;
+      for (std::uint32_t b = 0; b < complete; ++b) {
+        if (sc[static_cast<std::size_t>(t) * max_blocks + b] > threshold) {
+          expect[b] = true;
+          --remaining;
+        }
+      }
+      for (std::uint32_t b = 0; b < complete && remaining > 0; ++b) {
+        if (sc[static_cast<std::size_t>(t) * max_blocks + b] == threshold) {
+          expect[b] = true;
+          --remaining;
+        }
+      }
+      for (std::uint32_t b = 0; b < max_blocks; ++b) {
+        const bool got = ((words[b / 32] >> (b % 32)) & 1U) != 0;
+        mismatches += got == expect[b] ? 0 : 1;
       }
     }
-    for (std::uint32_t b = 0; b < complete && remaining > 0; ++b) {
-      if (scores[static_cast<std::size_t>(t) * max_blocks + b] == threshold) {
-        expect[b] = true;
-        --remaining;
-      }
-    }
-    for (std::uint32_t b = 0; b < max_blocks; ++b) {
-      const bool got = ((words[b / 32] >> (b % 32)) & 1U) != 0;
-      mismatches += got == expect[b] ? 0 : 1;
-    }
+  };
+  verify(mask, scores, true);
+  // Prefill passes score on WMMA tiles: split F16 queries keep the FP64
+  // bound and the top-k contract; chunked tiles give the same scores.
+  q::SelectBlocks(d_q, d_blocks, d_mask, d_scores, n_tokens, d_pos, 0, kHeads,
+                  kDim, kRatio, kBudget, mask_words, max_blocks, nullptr, 0,
+                  true);
+  const auto tiled_mask =
+      Download(d_mask, static_cast<std::size_t>(n_tokens) * mask_words);
+  const auto tiled_scores =
+      Download(d_scores, static_cast<std::size_t>(n_tokens) * max_blocks);
+  verify(tiled_mask, tiled_scores, false);
+  for (std::uint32_t first = 0; first < n_tokens; first += chunk) {
+    const auto count = std::min(chunk, n_tokens - first);
+    q::SelectBlocks(d_q + std::size_t{first} * kHeads * kDim, d_blocks,
+                    d_mask + std::size_t{first} * mask_words, d_scores, count,
+                    d_pos, first, kHeads, kDim, kRatio, kBudget, mask_words,
+                    max_blocks, nullptr, (start_pos + first + count) / kRatio,
+                    true);
   }
+  if (Download(d_mask, tiled_mask.size()) != tiled_mask)
+    throw std::runtime_error("chunked prefill selection changed the mask");
   std::cout << "block selection n=" << n_tokens << " start=" << start_pos
             << ": worst score error " << worst_score << ", mask mismatches "
             << mismatches << '\n';
@@ -259,12 +275,15 @@ void CheckQueryPrecisionBoundary() {
   auto* dp = Upload(std::vector<unsigned>{blocks * kRatio - 1});
   auto* dm = Upload(std::vector<unsigned>(words, 0));
   auto* ds = Upload(std::vector<float>(blocks, 0));
-  q::SelectBlocks(dq, dk, dm, ds, 1, dp, 0, kHeads, kDim, kRatio, kBudget,
-                  words, blocks, nullptr);
-  const auto mask = Download(dm, words);
-  if ((mask[(kBudget - 1) / 32] & (1U << ((kBudget - 1) % 32))) != 0 ||
-      (mask[kBudget / 32] & (1U << (kBudget % 32))) == 0)
-    throw std::runtime_error("F16 narrowing changed the top-k boundary");
+  // Both scorers: the prefill tiles split each query into two F16 parts.
+  for (const bool prefill : {false, true}) {
+    q::SelectBlocks(dq, dk, dm, ds, 1, dp, 0, kHeads, kDim, kRatio, kBudget,
+                    words, blocks, nullptr, 0, prefill);
+    const auto mask = Download(dm, words);
+    if ((mask[(kBudget - 1) / 32] & (1U << ((kBudget - 1) % 32))) != 0 ||
+        (mask[kBudget / 32] & (1U << (kBudget % 32))) == 0)
+      throw std::runtime_error("F16 narrowing changed the top-k boundary");
+  }
   for (void* p :
        {static_cast<void*>(dq), static_cast<void*>(dk), static_cast<void*>(dp),
         static_cast<void*>(dm), static_cast<void*>(ds)})

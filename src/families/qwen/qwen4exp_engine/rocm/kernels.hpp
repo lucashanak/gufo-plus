@@ -671,9 +671,9 @@ void RerotateKeys(const __half* source, __half* destination,
 /// complete block below its own tail, keeps the `budget` highest, and
 /// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block
 /// b visible). Every block is visible when the count fits the budget.
-/// Pooled cache keys are F16; queries enter F16 WMMA as a high part and a
-/// scaled low part (about 22 bits), and scores accumulate in FP32. A score
-/// is the same in every launch shape (eager tile, graph row, batch row). `scores` holds n_tokens * max_blocks floats;
+/// Queries retain F32 precision; pooled cache keys are F16. Scores
+/// still accumulate in FP32. `prefill` scores on WMMA tiles instead: split
+/// F16 queries (about 22 bits), the same scores at every chunk width. `scores` holds n_tokens * max_blocks floats;
 /// blocks past max_blocks are neither scored nor selected, whatever the
 /// device position (`mask_words` * 32 must cover max_blocks).
 /// `live_blocks`, when nonzero, bounds the complete blocks of the last
@@ -684,7 +684,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
-                  std::uint32_t live_blocks = 0);
+                  std::uint32_t live_blocks = 0, bool prefill = false);
 
 /// Per-token attention (decode and narrow batches). With `partials`
 /// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split

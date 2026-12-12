@@ -2,8 +2,9 @@
 // selections: rows 1..8 at the given depths, 512 four-token blocks per row,
 // neighbouring rows mostly sharing them. Also times the block selection
 // (indexer scores and top-k marks) of the same rows and of a 512-row prefill
-// chunk. Prints FNV-1a hashes of the attention output, the selection masks
-// and the selection scores.
+// chunk, each on the decode scorer (as graphs launch it, no live bound) and
+// on the prefill scorer (WMMA tiles). Prints FNV-1a hashes of the attention
+// output, the selection masks and the selection scores.
 //
 // decode_attn_bench [reps] [depths...]
 #include <hip/hip_fp16.h>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -166,14 +168,20 @@ int main(int argc, char** argv) try {
         Upload(std::vector<float>(std::size_t{kSelectRows} * wide_blocks));
     std::uint32_t* d_sel = Upload(
         std::vector<std::uint32_t>(std::size_t{kSelectRows} * wide_words));
-    for (const std::uint32_t rows : {1u, 2u, 4u, 8u, kSelectRows}) {
+    for (const auto [rows, prefill] :
+         {std::pair{1u, false}, std::pair{2u, false}, std::pair{4u, false},
+          std::pair{8u, false}, std::pair{1u, true}, std::pair{8u, true},
+          std::pair{32u, true}, std::pair{128u, true},
+          std::pair{kSelectRows, false}, std::pair{kSelectRows, true}}) {
       const bool wide = rows == kSelectRows;
       const std::uint32_t row_blocks = wide ? wide_blocks : blocks;
       const std::uint32_t row_words = wide ? wide_words : mask_words;
       const auto run = [&] {
         q::SelectBlocks(d_iq, d_bk, d_sel, d_scores, rows, d_pos, 0,
                         kIndexHeads, kIndexDim, kRatio, kSelected, row_words,
-                        row_blocks, nullptr, wide ? wide_live : blocks);
+                        row_blocks, nullptr,
+                        wide ? wide_live : (prefill ? (depth + rows) / kRatio : 0),
+                        prefill);
       };
       run();
       CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
@@ -192,9 +200,9 @@ int main(int argc, char** argv) try {
       }
       std::sort(us.begin(), us.end());
       std::printf(
-          "depth %6u rows %3u  select %8.1f us  hash %016llx  scores "
+          "depth %6u rows %3u %s select %8.1f us  hash %016llx  scores "
           "%016llx\n",
-          depth, rows, us[reps / 2], static_cast<unsigned long long>(hash),
+          depth, rows, prefill ? "prefill" : "decode ", us[reps / 2], static_cast<unsigned long long>(hash),
           static_cast<unsigned long long>(score_hash));
     }
     for (void* p : {static_cast<void*>(d_iq), static_cast<void*>(d_bk),

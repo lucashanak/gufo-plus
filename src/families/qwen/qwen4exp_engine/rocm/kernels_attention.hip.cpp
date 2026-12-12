@@ -333,13 +333,13 @@ __global__ void RerotateKeysKernel(
     y[i] = x[i];
 }
 
-// Indexer scores run on F16 WMMA (the structure of Loom's tiled QSA scorer).
-// Narrowing the F32 queries to F16 swaps blocks at the selection boundary,
-// so each query is split into an F16 high part and a scaled F16 low part:
-// both products with the F16 keys are exact in F32, and a score keeps about
-// 22 query bits. Every launch (prefill tile, decode row, batch row) computes
-// a (query, block) score with the same fragments, K order and head sum, so
-// the selection does not depend on the batch a row arrives in.
+// Keep indexer queries in F32: narrowing them before ranking can swap blocks
+// at the selection boundary. Decode and verification rows: a thread scores
+// one key, reusing it across all four heads, in the original wave32 F32
+// accumulation and reduction tree, so a verified row scores as its decode
+// row does. Prefill passes use the tiled WMMA scorer below (Loom's QSA
+// scorer structure) with split F16 queries; it keeps about 22 query bits
+// and gives every chunk width the same scores.
 constexpr std::uint32_t kSelectHeads = 4;
 
 constexpr std::uint32_t kSelectDim = 128;
@@ -353,6 +353,70 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
   cvt.u[0] = *reinterpret_cast<const uint4*>(p);
   cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
   return cvt.f;
+}
+
+template<bool kRows = false>
+__global__ void SelectScoreKernel(
+    const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
+    const std::uint32_t* start_pos, std::uint32_t first_token,
+    std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks,
+    [[maybe_unused]] AttentionBatchTable table = {}) {
+#pragma clang fp reassociate(off)
+  const auto t0 = blockIdx.x;
+  if constexpr (kRows)
+    blocks = table.sessions[table.rows[t0].session].blocks;
+  const auto complete =
+      (BatchPosition<kRows>(table, start_pos, t0) + first_token + 1) / ratio;
+  const auto b = blockIdx.y * blockDim.x + threadIdx.x;
+  // The position comes from the device, the row size from the host: a block
+  // past max_blocks has no score slot in this row.
+  if (t0 >= n_tokens || complete <= budget || b >= complete || b >= max_blocks)
+    return;
+  // Load both stored halves together. Unpacking preserves their exact F32
+  // values while avoiding a separate narrow memory load for each component.
+  std::uint32_t key[kSelectDim / 2];
+#pragma unroll
+  for (unsigned i = 0; i < kSelectDim / 2; ++i)
+    key[i] = reinterpret_cast<const std::uint32_t*>(
+        blocks)[std::size_t{b} * kSelectDim / 2 + i];
+  float total = 0.0F;
+#if __clang_major__ >= 23
+  // Newer LLVM versions hoist queries from all four unrolled heads,
+  // overflowing the scalar register file. LLVM 23 also spills into private
+  // memory. Keep one head live without changing the FMA or reduction order.
+#pragma unroll 1
+#else
+#pragma unroll
+#endif
+  for (unsigned h = 0; h < kSelectHeads; ++h) {
+    __builtin_amdgcn_sched_barrier(0);
+    const auto* query = q + (std::size_t{t0} * kSelectHeads + h) * kSelectDim;
+    float partial[32];
+#pragma unroll
+    for (unsigned lane = 0; lane < 32; ++lane) {
+      float dot = 0.0F;
+#pragma unroll
+      for (unsigned i = 0; i < 4; ++i) {
+        const auto bits = static_cast<unsigned short>(
+            key[(lane + i * 32) / 2] >> ((lane & 1) * 16));
+        dot = fmaf(query[lane + i * 32], __half2float(__ushort_as_half(bits)),
+                   dot);
+      }
+      partial[lane] = dot;
+      // Bound query-load hoisting: keeping all 128 scalar values live spills
+      // registers on gfx1151. Scheduling groups retain every FMA and sum.
+      if ((lane + 1) % 16 == 0)
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#pragma unroll
+    for (unsigned delta = 16; delta; delta >>= 1) {
+#pragma unroll
+      for (unsigned lane = 0; lane < delta; ++lane)
+        partial[lane] += partial[lane + delta];
+    }
+    total += fmaxf(partial[0], 0.0F);
+  }
+  scores[std::size_t{t0} * max_blocks + b] = total;
 }
 
 constexpr float kSelectLoScale = 2048.0F;
@@ -406,49 +470,11 @@ __device__ __forceinline__ void SelectWmma(const v16h (&hi)[kSelectSteps],
   }
 }
 
-// One query row per workgroup row (decode, narrow and batched rows): a wave
-// scores 16 blocks with the query's four heads in A rows 0, 4, 8 and 12.
-constexpr std::uint32_t kSelectRowBlocks = 16 * (kThreads / 32);
-
-template<bool kRows = false>
-__launch_bounds__(kThreads) __global__ void SelectScoreKernel(
-    const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
-    const std::uint32_t* start_pos, std::uint32_t first_token,
-    std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks,
-    [[maybe_unused]] AttentionBatchTable table = {}) {
-  const auto t0 = blockIdx.x;
-  if (t0 >= n_tokens)
-    return;
-  if constexpr (kRows)
-    blocks = table.sessions[table.rows[t0].session].blocks;
-  const std::uint32_t complete =
-      (BatchPosition<kRows>(table, start_pos, t0) + first_token + 1) / ratio;
-  // The position comes from the device, the row size from the host: a block
-  // past max_blocks has no score slot in this row.
-  const std::uint32_t end = min(complete, max_blocks);
-  const std::uint32_t lane = threadIdx.x & 31u;
-  const std::uint32_t sub = lane & 15u;
-  const std::uint32_t b0 =
-      ((blockIdx.y * (kThreads / 32)) + (threadIdx.x >> 5)) * 16;
-  if (complete <= budget || b0 >= end)
-    return;
-  v16h hi[kSelectSteps], lo[kSelectSteps];
-  SplitSelectQuery(q + ((std::size_t{t0} * kSelectHeads) + (sub >> 2)) *
-                           kSelectDim,
-                   (sub & 3u) == 0, hi, lo);
-  const std::uint32_t b = b0 + sub;
-  // Columns past `end` repeat the last live key; they are never stored.
-  v8f acc_hi = {}, acc_lo = {};
-  SelectWmma(hi, lo, blocks + (std::size_t{min(b, end - 1)} * kSelectDim),
-             acc_hi, acc_lo);
-  if ((lane >> 4) == 0 && b < end)
-    scores[(std::size_t{t0} * max_blocks) + b] =
-        SelectHeadSum(acc_hi, acc_lo, 0);
-}
-
-// Wide prefill chunks: a workgroup keeps 32 queries' fragments in registers
-// (four per wave) and streams 64-block key panels through LDS, reading each
-// key once per 32 queries instead of once per query.
+// Prefill passes: each F32 query is split into an F16 high part and a low
+// part scaled by 2^11; both products with the F16 keys are exact in F32. A
+// workgroup keeps 32 queries' fragments in registers (four per wave) and
+// streams 64-block key panels through LDS, reading each key once per 32
+// queries instead of once per query.
 constexpr std::uint32_t kTiledQueries = 4 * (kThreads / 32);
 constexpr std::uint32_t kTiledPanel = 64;
 constexpr std::uint32_t kTiledChunk = 256;
@@ -501,8 +527,10 @@ __launch_bounds__(kThreads) __global__ void SelectScoreTiledKernel(
       *reinterpret_cast<uint4*>(&k_lds[(r * kTiledStride) + (c * 8)]) = v;
     }
     SyncLds();
+    // Waves past the last query only stage keys (a short tail chunk).
 #pragma unroll 1
-    for (std::uint32_t kb = 0; kb < kTiledPanel / 16; ++kb) {
+    for (std::uint32_t kb = 0; wave_query < n_tokens && kb < kTiledPanel / 16;
+         ++kb) {
       const std::uint32_t b = p0 + (kb * 16) + sub;
       v8f acc_hi = {}, acc_lo = {};
       SelectWmma(hi, lo, &k_lds[((kb * 16) + sub) * kTiledStride], acc_hi,
@@ -2255,25 +2283,23 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
-                  std::uint32_t live_blocks) {
+                  std::uint32_t live_blocks, bool prefill) {
   if (heads != kSelectHeads || dim != kSelectDim) {
     return;
   }
   // Graph grids are sized by max_blocks so a captured decode graph replays
   // at any position; blocks past the live range return at once. An eager
   // launch passes its live range, sparing the empty workgroups.
-  // Eager launches score 32 queries per workgroup against shared key
-  // panels; both kernels give every (query, block) the same score.
-  if (live_blocks != 0) {
-    const std::uint32_t grid_blocks = std::min(live_blocks, max_blocks);
+  const std::uint32_t grid_blocks =
+      live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
+  if (prefill) {
     const dim3 grid((n_tokens + kTiledQueries - 1) / kTiledQueries,
                     (grid_blocks + kTiledChunk - 1) / kTiledChunk);
     hipLaunchKernelGGL(SelectScoreTiledKernel, grid, dim3(kThreads), 0,
                        stream, q, blocks, scores, n_tokens, start_pos,
                        first_token, ratio, budget, max_blocks);
   } else {
-    const dim3 grid(n_tokens,
-                    (max_blocks + kSelectRowBlocks - 1) / kSelectRowBlocks);
+    const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(SelectScoreKernel<>, grid, dim3(kThreads), 0, stream,
                        q, blocks, scores, n_tokens, start_pos, first_token,
                        ratio, budget, max_blocks, AttentionBatchTable{});
@@ -2474,8 +2500,7 @@ void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
   // As the single-session launch: score columns past a row's complete
   // blocks return at once. The selection is the exact top `budget` with
   // lowest-index ties at any block size.
-  const dim3 grid(n_rows,
-                  (max_blocks + kSelectRowBlocks - 1) / kSelectRowBlocks);
+  const dim3 grid(n_rows, (max_blocks + kThreads - 1) / kThreads);
   hipLaunchKernelGGL(SelectScoreKernel<true>, grid, dim3(kThreads), 0, stream,
                      q, nullptr, scores, n_rows, nullptr, 0U, ratio, budget,
                      max_blocks, table);
