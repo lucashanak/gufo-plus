@@ -1048,21 +1048,29 @@ bool Executor::PleProjectRows(const DeviceLayer& l, const Scratch& base,
             w.type == GgmlType::kF16) &&
            w.cols == c.PleEmbeddingDim();
   };
-  if (prefill_phase || !small(l.ple_key) || !small(l.ple_value))
+  if (prefill_phase || !small(l.ple_key) || !small(l.ple_value) ||
+      ple_emb_dev_ == nullptr || rows > kRouteRows)
     return false;
   const auto aligned = [](const void* p) {
     return reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
   };
   if (!aligned(l.ple_key.data) || !aligned(l.ple_value.data) ||
-      !aligned(base.ple_emb) || l.ple_key.cols % (32 * 4 * 4) != 0)
+      !aligned(ple_emb_dev_) || l.ple_key.cols % (32 * 4 * 4) != 0)
+    return false;
+  // The embeddings sit in host-coherent memory, uncached on the GPU, and
+  // every weight row's wave rereads all of them: project from a device copy
+  // (the same floats).
+  if (hipMemcpyAsync(ple_emb_dev_, base.ple_emb,
+                     std::size_t{rows} * c.PleEmbeddingDim() * sizeof(float),
+                     hipMemcpyDeviceToDevice, stream_) != hipSuccess)
     return false;
   const std::uint32_t hc_dim = c.HcDim();
   if (!SmallGemmWholeRows(l.ple_key.data, SmallType(l.ple_key.type),
-                          base.ple_emb, base.ple_key, rows, l.ple_key.rows,
+                          ple_emb_dev_, base.ple_key, rows, l.ple_key.rows,
                           l.ple_key.cols, stream_) ||
       !SmallGemmWholeRows(l.ple_value.data, SmallType(l.ple_value.type),
-                          base.ple_emb, base.ple_value, rows, l.ple_value.rows,
-                          l.ple_value.cols, stream_))
+                          ple_emb_dev_, base.ple_value, rows,
+                          l.ple_value.rows, l.ple_value.cols, stream_))
     return false;
   RmsNormRows(base.ple_key, l.ple_norm_key.f32(), base.ple_key, rows, hc_dim,
               c.hc_count, c.rms_eps, stream_);

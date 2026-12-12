@@ -1617,6 +1617,10 @@ private:
   /// gate/up reads x's Q8_1 rows from the activation scratch.
   void* moe_side_q8_{nullptr};
   std::size_t moe_side_q8_bytes_{0};
+  /// A device copy of the batch's PLE n-gram embeddings (PleProjectRows):
+  /// the scratch rows are host-coherent memory, which the GPU caches not at
+  /// all, and every projection wave rereads them.
+  float* ple_emb_dev_{nullptr};
   /// The one-token gated expert launch's group counters (zeroed; see
   /// qwen4exp_mmq_moe_gated_down_vec), 32 slots of kMoeDownQ8Rows rows.
   void* moe_down_q8_state_{nullptr};
