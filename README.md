@@ -2,7 +2,7 @@
 
 A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`, 128 GiB). It tracks upstream and carries work that has not been merged there yet; finished pieces are sent upstream as pull requests.
 
-**Current branch: [`fork/v041-drafter`](https://github.com/lucashanak/gufo-plus/tree/fork/v041-drafter)**, which is upstream `main` after v0.41.0 (4d83997a) plus the changes below. It is the build that runs in production here.
+**Current branch: [`fork/v041-loomport`](https://github.com/lucashanak/gufo-plus/tree/fork/v041-loomport)**, which is upstream `main` after v0.41.0 (4d83997a) plus the changes below. It runs Qwen4-35B-A3B in production here. Flash-Next, Ornith and Qwen3.8-27B still run on [`fork/v041-drafter`](https://github.com/lucashanak/gufo-plus/tree/fork/v041-drafter); `fork/v041-loomport` adds to it only Qwen4 engine changes, and I have not qualified it on the other models.
 
 ## What this fork adds
 
@@ -10,7 +10,7 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
   - Qwen3.8 Flash-Next gives the same tokens regardless of batch size, how a prompt is split into prefill passes, position, context length or timing.
   - ROCm 10.1's new offload driver re-optimizes device code with full LTO, which reorders fast-math arithmetic. This fork builds HIP with `--no-offload-new-driver` and pins a few kernels, so ROCm 10.1 output is byte-identical to ROCm 7.2.
   - Every upstream merge is gated on byte-identical greedy output across all production models.
-  - Qwen4-35B-A3B is the exception: it runs on upstream's shared `qwen4exp` engine, built with the new offload driver, and matches upstream `main` byte for byte.
+  - Qwen4-35B-A3B is the exception. It runs on upstream's shared `qwen4exp` engine, built with the new offload driver. Since `fork/v041-loomport` its arithmetic may differ from upstream's when quality holds: against llama.cpp on the CPU, mean KL may rise by at most 0.001 and next-token NLL by at most 0.003 (paired 95 % intervals), and top-1 agreement may drop by at most 0.3 points. Speculative decoding still gives AR's exact output, and batch width, seeded sampling and prompt splitting still do not change any bytes.
 - **Flash-Next expert formats.** Decode handles 18 expert formats found in llama.cpp and Unsloth mixes (IQ1–IQ4, IQ4_NL, Q2_K–Q6_K, Q4_0/Q4_1/Q5_0/Q5_1, Q8_0), with WMMA prefill for the common ones.
 - **Flash-Next speed.**
   - Long prompt-lookup copies are verified 64 rows wide and extended by derived lookup, which speeds up code rewrites severalfold over plain decode.
@@ -23,6 +23,9 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
   - The small MTP head drafts in every batch, and PLE rows of MTP chains are prefetched while they are drafted.
   - Copies keep the widest width that shared session state allows.
   - Prompt passes of 8,192 rows or more are waited for asleep.
+  - **Prefill indexer scorer on WMMA.** In prompt passes, the sparse-attention indexer scores its key blocks on F16 WMMA, with the queries split into high and low halves (about 22 bits) and 32-query tiles that share key panels in LDS. Decode, verification and batched rows keep the F32 scorer. A 175K-token prompt is processed 4.4 % faster. Mean KL on a 16K window rises by 0.00006 ± 0.00037, and NLL is unchanged.
+  - **Output head on int8 WMMA.** The Q6_K output head (248,320 × 2,048) runs on int8 WMMA in one weight pass for up to 32 rows. Each workgroup decodes 32 head rows once into LDS, and the next block's loads are issued behind the current matrix work. It takes 2.0 ms for 1–16 rows and 2.6–2.8 ms for 17–32, against 1.8 ms for one row and 5.2–10.4 ms for 16–32 rows with the previous dp4a kernel. Every width gives a row its one-row result bit for bit, so speculative decoding still matches AR. Eight-user decode is 3.8 % faster, and replayed coding-agent traffic is 8 % faster at four parallel requests (2.7 % single-stream).
+  - **Routed down projection per expert run.** Slots that share an expert read its Q5_K/Q6_K down rows once per run of up to eight. Outputs are byte-identical.
   - **Drafter per request.** Started with `--speculative mtp --dflash-model PATH`, the server loads DFlash2 beside MTP (about +0.5 GB). A chat, Messages or Responses request may send `"speculative": "mtp"` or `"dflash2"`; without the field it drafts with MTP, byte-identical to an MTP-only server. The drafter is part of the prompt cache identity, so cached prefixes and RAM snapshots never cross drafters. Mixed batches work. On replayed coding-agent traffic (sampled, thinking on, tools) DFlash2 decodes 13 % faster single-stream and 8 % faster at 4 parallel requests. Chat traffic stays on MTP, which is better for Czech.
 - **Fine-tuned MTP head for Swift 1.5.** Swift ships the base model's MTP head. A head trained on Swift's own outputs raises draft acceptance by 4–6 points (+3–5 % decode), with byte-identical outputs.
 - **Qwen3.6-35B-A3B / Ornith 1.5 35B** (extension `qwen36_35b_a3b`).
@@ -43,11 +46,11 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
 | Ornith 1.5 35B Q6dense | 90.6 | 951 s | 125,223 |
 | Qwen3.8 Flash-Next, v3 recipe | 95.3 | 1,361 s | 133,578 |
 | Halogen (closed source), same machine | 95.3 | 1,789 s | 136,589 |
-| Qwen4-35B-A3B UD-Q4_K_XL ¹ | 95.3 | 559 s | 68,466 |
+| Qwen4-35B-A3B UD-Q4_K_XL ¹ | 95.3 | 506 s | 68,237 |
 
 The first four scores use the suite's original answer keys. `fork/v041-drafter` produces byte-identical outputs to the Flash-Next and Ornith runs.
 
-¹ Scored with the corrected keys (148 questions), on `fork/v041`. The same model scored 96.6 on `fork/v040`. The difference is greedy output that changed with upstream's numerics (#1674, #1712, #1754); the per-question changes look like trajectory noise.
+¹ Scored with the corrected keys (148 questions), on `fork/v041-loomport`. `fork/v041` scored the same 95.3 (141/148) with 68,466 tokens in 559 s, and the same questions failed on both. The model scored 96.6 on `fork/v040`. The difference is greedy output that changed with upstream's numerics (#1674, #1712, #1754); the per-question changes look like trajectory noise.
 
 ## Upstream status
 
