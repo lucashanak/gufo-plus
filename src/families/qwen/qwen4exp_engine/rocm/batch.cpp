@@ -1412,7 +1412,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (model_->layers()[il].linear)
         continue;
       const auto& attention = session.attention_[il];
-      batch_attention = attention.rope == nullptr &&
+      // A text session's descriptor (no images: prefix 0, delta 0) gives
+      // RopePosition the physical position, as a null one does. Every
+      // session of a vision-capable model holds one (PrepareRope), so
+      // requiring null kept the batched launches off.
+      batch_attention = (attention.rope == nullptr ||
+                         session.vision_input_.layout().images.empty()) &&
                         attention.index_k != nullptr &&
                         attention.block_k != nullptr;
     }

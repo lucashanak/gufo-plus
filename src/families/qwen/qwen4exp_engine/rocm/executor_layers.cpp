@@ -1,3 +1,5 @@
+#include <cstdio>
+
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
@@ -1692,7 +1694,13 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
                               std::uint32_t max_context) const {
   const Config& c = config();
   const MixerHeads& heads = l.heads;
-  ++attention_batches_;
+  // One line per process, so a server log shows that a decode batch's
+  // sparse attention runs batched (the per-session route is silent).
+  if (++attention_batches_ == 1)
+    std::fprintf(stderr,
+                 "qwen4exp: decode batch attention batched (%u sessions, %u "
+                 "rows)\n",
+                 sessions, rows);
   const auto* rows_table =
       static_cast<const AttentionBatchRow*>(attn_batch_table_);
   const AttentionBatchTable table{
