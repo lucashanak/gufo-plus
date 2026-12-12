@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B quality
 
-As of December 6, 2026.
+As of December 12, 2026.
 
 Logits of a 1029-token prose and code prompt and a 7493-token document.
 A 190-token tool prompt with thinking off is the outlier: against the F32
@@ -49,6 +49,19 @@ unchanged (the same host re-encoding each tensor took alone), so logits do not
 move: greedy `output_sha256` is identical at depth 0 for both checkpoints, and
 the draft acceptance counts match (72 cycles, 100 drafted, 56 accepted on the
 ud-Q4_K_XL text).
+
+The prefill-only WMMA indexer scorer (split-F16 hi + lo·2⁻¹¹ tiles, December
+12) against prod b471a88b, both scored against llama.cpp 1.1.1 on the CPU
+(`--kl-divergence-base`), paired per row:
+
+| Set | Rows | Prod mean KL | WMMA scorer | Paired KL | Same top |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One 16,384-token window (sparse selection active) | 16,382 | 0.01375 | 0.01382 | +0.00006 ± 0.00037 | 95.32 → 95.46% |
+| Eleven 2,048-token windows (no selection below 8,192) | 11,253 | 0.01439 | 0.01439 | +0.00000 (identical) | 96.12% |
+
+Next-token NLL over 23,200 positions (2,048-token passes into a 24,576
+context): 0.994198 against 0.994181, paired −0.00002 ± 0.00130. Within the
+relaxed Qwen4 gate (KL ≤ +0.001, NLL ≤ +0.003, top-1 ≥ −0.3 pp).
 
 ## UD-Q8_K_XL
 
