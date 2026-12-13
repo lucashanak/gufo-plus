@@ -75,6 +75,28 @@ std::optional<ResolvedReasoningBudget> ResolveReasoningBudget(
                               request.speculative + "'");
 }
 
+/// The drafter a request that chose none decodes with. A sampled request
+/// drafts with DFlash2 when the runner offers it: sampled MTP keeps
+/// noticeably fewer proposals per verification (Qwen4: 1.3-1.7 against
+/// 2.0-2.2 tokens per step at C4/C8). Greedy requests keep the server's own
+/// drafter, so their output never depends on this choice; it would not
+/// anyway, since verification over the full vocabulary decides every greedy
+/// token. A sampled request still reproduces for a fixed seed: the choice
+/// reads only its own sampling settings and the loaded drafters, never load.
+/// Returns the routed copy, or nothing when the request keeps its drafter.
+[[maybe_unused]] std::optional<ChatRequest> RouteSampledDrafter(
+    const ChatRequest& request, const TextModelRunner& runner,
+    const sampling::SamplingConfig& sampling) {
+  if (!request.speculative.empty() || !sampling.uses_random_sampling())
+    return std::nullopt;
+  const auto offered = runner.Descriptor().capabilities.request_drafters;
+  if (std::ranges::find(offered, std::string_view("dflash2")) == offered.end())
+    return std::nullopt;
+  auto routed = request;
+  routed.speculative = "dflash2";
+  return routed;
+}
+
 }  // namespace
 
 std::size_t CountReasoningTokens(
@@ -674,10 +696,13 @@ InferenceBackend::Result InferenceBackend::chat(
     return {};
   }
   CheckRequestDrafter(request, state->scheduler->runner());
+  const auto routed = RouteSampledDrafter(request, state->scheduler->runner(),
+                                          sampling_config);
+  const auto& drafted = routed ? *routed : request;
   auto effective_sampling = sampling_config;
-  auto constrained = ConstrainChatRequest(request, state->scheduler->runner(),
+  auto constrained = ConstrainChatRequest(drafted, state->scheduler->runner(),
                                           &effective_sampling);
-  const auto& effective_request = constrained ? *constrained : request;
+  const auto& effective_request = constrained ? *constrained : drafted;
   auto prompt = state->scheduler->runner().PreparePrompt(effective_request);
   if (!prompt.has_value() || prompt->tokens.empty()) {
     return {};
@@ -764,13 +789,16 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   }
 
   CheckRequestDrafter(request, state->scheduler->runner());
+  const auto routed = RouteSampledDrafter(request, state->scheduler->runner(),
+                                          sampling_config);
+  const auto& drafted = routed ? *routed : request;
   auto effective_sampling = sampling_config;
   std::optional<sampling::JsonConstraint::ToolFormat> tool_format;
   std::string tool_dialect;
   auto constrained =
-      ConstrainChatRequest(request, state->scheduler->runner(),
+      ConstrainChatRequest(drafted, state->scheduler->runner(),
                            &effective_sampling, &tool_format, &tool_dialect);
-  const auto& effective_request = constrained ? *constrained : request;
+  const auto& effective_request = constrained ? *constrained : drafted;
   auto prompt = state->scheduler->runner().PreparePrompt(effective_request);
   if (!prompt.has_value() || prompt->tokens.empty()) {
     return TextGenerationBackend::start_chat(
