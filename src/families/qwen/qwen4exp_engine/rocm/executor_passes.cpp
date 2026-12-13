@@ -492,6 +492,10 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto routed_down_tiles = routed_down_tiles_;
   const auto routed_tile_rows = routed_tile_rows_;
   const auto routed_tile_cols = routed_tile_cols_;
+  // A pass inside the hook (an arrival's prompt) sets both for its own
+  // session and clears the first on return.
+  const bool chunked_pass = gdn_chunked_pass_;
+  const auto pass_pending = gdn_pass_pending_;
   const bool phase = prefill_phase;
   // Decode rows, MTP verification and batched chains included, stay below
   // kHookParkedRows of the shared scratch. Park those rows of the buffers
@@ -584,6 +588,8 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   routed_down_tiles_ = routed_down_tiles;
   routed_tile_rows_ = routed_tile_rows;
   routed_tile_cols_ = routed_tile_cols;
+  gdn_chunked_pass_ = chunked_pass;
+  gdn_pass_pending_ = pass_pending;
   UseYarn(session);
   prefetch_deferred_ = false;
   if (prefetch_deferred) {
