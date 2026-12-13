@@ -491,9 +491,70 @@ void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
 struct GdnCheckpoint {
   float* state[kMaxPassCheckpoints] = {};
   float* history[kMaxPassCheckpoints] = {};
+  /// A chunked pass's pending rows at the checkpoint (GdnChunked).
+  float* rows[kMaxPassCheckpoints] = {};
   std::uint32_t tokens[kMaxPassCheckpoints] = {};
   std::uint32_t count = 0;
 };
+
+/// Prefill runs the recurrence in its chunked (WY) form: chunks of
+/// kGdnChunkRows rows counted from the row at which the stored state stands
+/// (its chunk start). The state advances only over whole chunks; the rows
+/// of the last, partial chunk stay pending: their convolved k and v and
+/// their alpha/beta are kept beside the state (at most kGdnPendingRows) and
+/// rejoin the next prefill pass's first chunk, so a prompt split anywhere
+/// gives the same bits as the unsplit pass. Row i of a chunk depends only
+/// on its rows up to i. Decode and verification keep the token recurrence;
+/// GdnAdvancePending folds the pending rows into the state before them.
+inline constexpr std::uint32_t kGdnChunkRows = 32;
+inline constexpr std::uint32_t kGdnPendingRows = kGdnChunkRows - 1;
+/// The chunked route's shapes: 128-wide heads, at most this many value heads
+/// per key head.
+inline constexpr std::uint32_t kGdnChunkHeadDim = 128;
+inline constexpr std::uint32_t kGdnChunkHeadsPerKey = 4;
+
+/// Floats of one pending row: k [k_heads * d], v [v_heads * d], then
+/// alpha | beta [2 * v_heads].
+constexpr std::uint32_t GdnPendingRowFloats(std::uint32_t k_heads,
+                                            std::uint32_t v_heads,
+                                            std::uint32_t d) {
+  return (k_heads + v_heads) * d + 2 * v_heads;
+}
+
+/// Scratch floats of a chunked pass over `rows` rows (pending included):
+/// T [v_heads][chunk][32][32] and the cumulative log-decays
+/// G [v_heads][chunk][32].
+constexpr std::size_t GdnChunkScratchT(std::size_t rows,
+                                       std::uint32_t v_heads) {
+  return std::size_t{v_heads} * ((rows + kGdnChunkRows - 1) / kGdnChunkRows) *
+         kGdnChunkRows * kGdnChunkRows;
+}
+constexpr std::size_t GdnChunkScratchG(std::size_t rows,
+                                       std::uint32_t v_heads) {
+  return std::size_t{v_heads} * ((rows + kGdnChunkRows - 1) / kGdnChunkRows) *
+         kGdnChunkRows;
+}
+
+/// A prefill pass's chunked recurrence (GatedDeltaNet with d == 128 on the
+/// row_split route). The stored state is the chunk start; `pending` rows
+/// of the chunk wait in `rows` ([kGdnPendingRows][GdnPendingRowFloats]).
+/// The pass leaves the new chunk start in the state and its own pending
+/// rows in `rows`. A checkpoint of the pass receives the chunk start at
+/// its row as its state and its pending rows in GdnCheckpoint::rows.
+struct GdnChunked {
+  float* rows{nullptr};
+  std::uint32_t pending{0};
+  float* t{nullptr};  ///< GdnChunkScratchT(pending + rows) floats
+  float* g{nullptr};  ///< GdnChunkScratchG(pending + rows) floats
+};
+
+/// Folds `pending` (1..kGdnPendingRows) rows into `state` with the chunk
+/// arithmetic, as the last chunk of a pass that ends there would if it
+/// advanced: the state then stands after those rows. Scratch as GdnChunked.
+bool GdnAdvancePending(float* state, const float* rows, std::uint32_t pending,
+                       float* t, float* g, const float* a, const float* dt,
+                       std::uint32_t k_heads, std::uint32_t v_heads,
+                       std::uint32_t d, float eps, hipStream_t stream);
 
 /// The alpha/beta projection GatedDeltaNet runs before its recurrence:
 /// out[t][2 * v_heads] = SmallGemm(w [2 * v_heads][k], x [t][k]). `out` is the
@@ -562,7 +623,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
                    hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
-                   GdnAlphaBeta projection = {}, GdnPending pending = {});
+                   GdnAlphaBeta projection = {}, GdnPending pending = {},
+                   const GdnChunked* chunked = nullptr);
 
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows that keeps its convolution history

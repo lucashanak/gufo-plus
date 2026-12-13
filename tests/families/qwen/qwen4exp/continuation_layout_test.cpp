@@ -51,9 +51,11 @@ void Reject(F&& f) {
 void Check(bool mtp) {
   const auto c = ProductionGeometry();
   const qfn::ContinuationLayout layout(c, mtp, 100000, 8);
-  Require(layout.Components().size() == (mtp ? 130 : 124),
+  // 36 linear layers: convolution history, recurrent state and 31 pending
+  // recurrent rows of (16 + 48) * 128 + 2 * 48 floats each.
+  Require(layout.Components().size() == (mtp ? 166 : 160),
           "state inventory omitted a component");
-  Require(layout.PrivateBytes() == (mtp ? 133032096 : 131614880),
+  Require(layout.PrivateBytes() == (mtp ? 170029728 : 168612512),
           "private byte claim differs from independent geometry");
   Require(layout.RawCapacity() == 2048, "raw ring reserve is not bounded");
   for (const auto target : {32768U, 100000U}) {
@@ -115,7 +117,7 @@ void CheckExtendedContext(bool mtp) {
     const qfn::ContinuationLayout layout(scaled, mtp, context, 8);
     Require(scaled.context_length == 262144,
             "continuation scaling rewrote the native context");
-    Require(layout.Components().size() == (mtp ? 130 : 124),
+    Require(layout.Components().size() == (mtp ? 166 : 160),
             "extended context changed the state inventory");
     Require(layout.RawCapacity() == 2048,
             "extended context inflated the bounded raw ring");

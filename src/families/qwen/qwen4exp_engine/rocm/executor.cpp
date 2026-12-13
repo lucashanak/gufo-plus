@@ -380,8 +380,11 @@ std::size_t Executor::CheckpointSlotBytes(const Session& session) const {
       has_mtp() ? std::size_t{options_.max_speculative} * c.HcDim() : 0;
   for (const auto& linear : session.linear_)
     if (linear.state)
-      floats += std::size_t{c.ssm_conv_kernel - 1} * heads.SsmConvChannels() +
-                std::size_t{heads.ssm_v} * heads.ssm_dim * heads.ssm_dim;
+      floats +=
+          std::size_t{c.ssm_conv_kernel - 1} * heads.SsmConvChannels() +
+          std::size_t{heads.ssm_v} * heads.ssm_dim * heads.ssm_dim +
+          std::size_t{kGdnPendingRows} *
+              GdnPendingRowFloats(heads.ssm_k, heads.ssm_v, heads.ssm_dim);
   if (c.ple_layer >= 0)
     floats += std::size_t{c.PleConvHistory()} * c.HcDim();
   if (dflash2())  // the drafter's window (PrefillCheckpoint::dflash_window)
@@ -471,6 +474,9 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
       std::size_t{c.ssm_conv_kernel - 1} * heads.SsmConvChannels();
   const auto recurrent =
       std::size_t{heads.ssm_v} * heads.ssm_dim * heads.ssm_dim;
+  const auto pending_rows =
+      std::size_t{kGdnPendingRows} *
+      GdnPendingRowFloats(heads.ssm_k, heads.ssm_v, heads.ssm_dim);
   if (slot == 0 && !checkpoint_storage_[0]) {
     AssignError(error_msg, "prefill checkpoint arena is not reserved");
     return nullptr;
@@ -494,7 +500,12 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     storage += conv;
     view.linear_[il].state = storage;
     storage += recurrent;
+    view.linear_[il].rows = storage;
+    storage += pending_rows;
   }
+  // A prefill pass is chunked: the checkpoint's state is the chunk start at
+  // its row and the rest of that chunk its pending rows.
+  view.gdn_rows_ = (source.gdn_rows_ + prefix) % kGdnChunkRows;
   if (c.ple_layer >= 0) {
     view.ple_history_ = storage;
     storage += std::size_t{c.PleConvHistory()} * c.HcDim();
@@ -550,6 +561,7 @@ void Session::Reset(bool reuse_mtp) {
   // makes later MTP requests allocate and record those shapes again. Its full
   // bound is already included in speculative SessionBytes and AllocatedBytes.
   gdn_pending_ = 0;
+  gdn_rows_ = 0;
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
   chain_spec_ = false;
@@ -1372,6 +1384,7 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       auto& l = s->linear_[il];
       l.conv_state = state.data<float>(ids.conv);
       l.state = state.data<float>(ids.state);
+      l.rows = state.data<float>(ids.rows);
     } else {
       auto& at = s->attention_[il];
       at.k_cache = state.data<__half>(ids.k);
@@ -1869,6 +1882,10 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
                              heads.SsmConvChannels() * sizeof(float));
       ids.state = state.Fixed(std::size_t{heads.ssm_v} * heads.ssm_dim *
                               heads.ssm_dim * sizeof(float));
+      ids.rows = state.Fixed(
+          std::size_t{kGdnPendingRows} *
+          GdnPendingRowFloats(heads.ssm_k, heads.ssm_v, heads.ssm_dim) *
+          sizeof(float));
     } else {
       ids = attention(kv_row);
     }
@@ -1948,7 +1965,11 @@ std::size_t Executor::DeferredScratchBytes() const {
   const auto state = std::size_t{heads.ssm_v} * heads.ssm_dim * heads.ssm_dim;
   const auto ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
-  const auto mutable_bytes = (linear * (conv + state) + ple) * sizeof(float);
+  const auto rows =
+      std::size_t{kGdnPendingRows} *
+      GdnPendingRowFloats(heads.ssm_k, heads.ssm_v, heads.ssm_dim);
+  const auto mutable_bytes =
+      (linear * (conv + state + rows) + ple) * sizeof(float);
   // Slot 0 holds a pass's first in-pass checkpoint. A pass with more takes
   // the others only while it runs (ReleasePassCheckpointStorage).
   if (!checkpoint_storage_[0]) {

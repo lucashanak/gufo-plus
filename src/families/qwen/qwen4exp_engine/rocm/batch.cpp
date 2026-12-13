@@ -1191,6 +1191,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     if (!MaterializeGdn(*item.session, error,
                         !chain_gdn || item.session->gdn_pending_ != 0))
       return false;
+    if (!AdvanceGdnRows(*item.session, error))
+      return false;
     if (chain_gdn && item.session->ring_allocation_ == nullptr &&
         !AllocateGdnRing(*item.session, error))
       return false;

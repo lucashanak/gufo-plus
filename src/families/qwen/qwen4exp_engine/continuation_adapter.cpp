@@ -42,15 +42,17 @@ bool Pool(ContinuationPart part) {
          part == ContinuationPart::kDraftPooledKeys;
 }
 struct Metadata {
-  std::uint32_t version{2};
+  std::uint32_t version{3};
   std::uint32_t target{}, draft{}, blocks{}, draft_blocks{}, hidden_base{};
   std::uint32_t residual_valid{}, image_bytes{};
+  std::uint32_t gdn_rows{};  ///< Session::gdn_rows_
   NgramHistory ngram;
   MtpLengthState policy;
   speculative::PromptLookup<>::State lookup;
   std::array<std::uint8_t, 32> image{};
 };
 static_assert(sizeof(Metadata) <= kContinuationMetadataBytes);
+static_assert(kContinuationPendingRows == rocm::kGdnPendingRows);
 using Coverage = std::vector<std::pair<std::size_t, std::size_t>>;
 bool Covered(Coverage ranges, std::size_t end) {
   std::ranges::sort(ranges);
@@ -656,6 +658,9 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
     case ContinuationPart::kRecurrent:
       add(native.linear_[component.layer].state, bytes);
       break;
+    case ContinuationPart::kPendingRows:
+      add(native.linear_[component.layer].rows, bytes);
+      break;
     case ContinuationPart::kPleHistory:
       add(native.ple_history_, bytes);
       break;
@@ -757,6 +762,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
         native.position_ - (state.checkpoint ? state.checkpoint->hidden_rows
                                              : session.KeptHiddenRows());
     metadata.residual_valid = native.mtp_.residual_valid;
+    metadata.gdn_rows = native.gdn_rows_;
     metadata.ngram = native.ngram_;
     metadata.policy = session.draft_length_.State();
     metadata.lookup = session.lookup_.Save();
@@ -1060,7 +1066,9 @@ bool ContinuationAdapter::Validate(
   auto& session = *state.session;
   auto& native = *session.session_;
   auto policy = session.draft_length_;
-  if (metadata.version != 2 || metadata.hidden_base > metadata.target ||
+  if (metadata.version != 3 || metadata.hidden_base > metadata.target ||
+      metadata.gdn_rows > rocm::kGdnPendingRows ||
+      metadata.gdn_rows > metadata.target ||
       metadata.target - metadata.hidden_base >
           model_->executor_->max_speculative() ||
       metadata.residual_valid > 1 ||
@@ -1099,6 +1107,7 @@ bool ContinuationAdapter::Validate(
   native.mtp_.position = metadata.draft;
   native.mtp_.blocks = metadata.draft_blocks;
   native.mtp_.residual_valid = metadata.residual_valid;
+  native.gdn_rows_ = metadata.gdn_rows;
   native.ngram_ = metadata.ngram;
   native.spec_base_ = metadata.target;
   native.spec_tokens_ = 0;

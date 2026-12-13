@@ -36,7 +36,14 @@ enum class ContinuationPart {
   kKeptHidden,
   /// The DFlash2 drafter's context window (Dflash2::WindowHeader and rows).
   kDraftWindow,
+  /// A prefill's pending recurrent rows (rocm::GdnChunked), the whole buffer.
+  kPendingRows,
 };
+
+/// Rows of the pending recurrent buffer of a linear layer
+/// (rocm::kGdnPendingRows) and the floats of one row
+/// (rocm::GdnPendingRowFloats).
+inline constexpr std::uint32_t kContinuationPendingRows = 31;
 
 struct ContinuationComponent {
   cache::ComponentDescriptor descriptor;

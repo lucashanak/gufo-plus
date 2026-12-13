@@ -57,6 +57,13 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
           std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim *
               sizeof(float),
           layer);
+      add(ContinuationPart::kPendingRows, 0,
+          std::size_t{kContinuationPendingRows} *
+              ((std::size_t{c.ssm_num_k_heads} + c.ssm_num_v_heads) *
+                   c.ssm_head_dim +
+               2 * std::size_t{c.ssm_num_v_heads}) *
+              sizeof(float),
+          layer);
     } else {
       add(ContinuationPart::kKey, std::size_t{c.AttentionKvDim()} * 2, 0,
           layer);
