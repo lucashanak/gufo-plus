@@ -322,6 +322,20 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if ((!lazy_gdn || prefill_phase || !checkpoints.empty()) &&
       !MaterializeGdn(session, error_msg))
     return false;
+  // Prefill runs the chunked recurrence after the session's pending rows;
+  // any other pass first folds them into the state.
+  if (!prefill_phase && !AdvanceGdnRows(session, error_msg))
+    return false;
+  struct ChunkedPassScope {
+    const Executor* executor;
+    ~ChunkedPassScope() { executor->gdn_chunked_pass_ = false; }
+  } chunked_scope{this};
+  const MixerHeads& gdn_heads = model_->trunk_heads();
+  gdn_chunked_pass_ =
+      prefill_phase && !speculative && gdn_heads.ssm_dim == kGdnChunkHeadDim &&
+      gdn_heads.ssm_k != 0 && gdn_heads.ssm_v % gdn_heads.ssm_k == 0 &&
+      gdn_heads.ssm_v / gdn_heads.ssm_k <= kGdnChunkHeadsPerKey;
+  gdn_pass_pending_ = session.gdn_rows_;
   if (lazy_gdn && session.rollback_table_ == nullptr &&
       !UploadRollbackTable(session, error_msg))
     return false;
@@ -473,6 +487,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
 
   session.position_ += n;
+  if (gdn_chunked_pass_)
+    session.gdn_rows_ = (session.gdn_rows_ + n) % kGdnChunkRows;
   if (sparse) {
     session.blocks_ = complete;
   }
@@ -777,6 +793,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         capture.state[capture.count] = checkpoint->state->linear_[il].state;
         capture.history[capture.count] =
             checkpoint->state->linear_[il].conv_state;
+        capture.rows[capture.count] = checkpoint->state->linear_[il].rows;
         capture.tokens[capture.count++] = checkpoint->tokens;
       }
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
@@ -1148,6 +1165,28 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
          Check(hipStreamSynchronize(stream), "state rollback", error_msg);
 }
 
+bool Executor::AdvanceGdnRows(Session& session, std::string* error_msg) const {
+  const std::uint32_t rows = std::exchange(session.gdn_rows_, 0U);
+  if (rows == 0)
+    return true;
+  const Config& c = config();
+  const MixerHeads& heads = model_->trunk_heads();
+  const auto& layers = model_->layers();
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const auto& l = session.linear_[il];
+    if (l.state == nullptr)
+      continue;
+    if (!GdnAdvancePending(l.state, l.rows, rows, s_.gdn_raw, s_.qn,
+                           layers[il].ssm_a.f32(), layers[il].ssm_dt.f32(),
+                           heads.ssm_k, heads.ssm_v, heads.ssm_dim, c.rms_eps,
+                           stream_)) {
+      AssignError(error_msg, "pending recurrent rows cannot be folded in");
+      return false;
+    }
+  }
+  return Check(hipGetLastError(), "pending recurrent rows", error_msg);
+}
+
 bool Executor::Rollback(Session& session, std::uint32_t keep,
                         std::string* error_msg, float* logits) const {
   const Config& c = config();
@@ -1318,7 +1357,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
 }
 
 constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
-                                             'N', 'A', 'P', '6'};
+                                             'N', 'A', 'P', '7'};
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -1342,6 +1381,8 @@ struct SnapshotHeader {
   std::uint32_t mtp_residual_valid;
   std::uint32_t hidden_rows;
   std::uint32_t image_count;
+  std::uint32_t rows_elems;  ///< pending rows buffer of a linear layer
+  std::uint32_t gdn_rows;    ///< Session::gdn_rows_
   // Rotated K depends on the rope scaling at every position.
   float rope_factor;
   std::uint32_t rope_original_context;
@@ -1352,7 +1393,7 @@ struct SnapshotHeader {
 };
 static_assert(std::is_trivially_copyable_v<SnapshotHeader>);
 // The four rope fields must not push payload_bytes off its 8-byte alignment.
-static_assert(offsetof(SnapshotHeader, payload_bytes) == 104);
+static_assert(offsetof(SnapshotHeader, payload_bytes) == 112);
 
 namespace {
 
@@ -1364,6 +1405,8 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
   h.full_attention_interval = c.full_attention_interval;
   h.conv_elems = (c.ssm_conv_kernel - 1) * heads.SsmConvChannels();
   h.state_elems = heads.ssm_v * heads.ssm_dim * heads.ssm_dim;
+  h.rows_elems = kGdnPendingRows *
+                 GdnPendingRowFloats(heads.ssm_k, heads.ssm_v, heads.ssm_dim);
   h.kv_row = heads.AttentionKvDim();
   h.indexer_head_dim = c.indexer_head_dim;
   h.compress_ratio = c.compress_ratio;
@@ -1393,7 +1436,7 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
   return h.magic == mine.magic && h.num_layers == mine.num_layers &&
          h.full_attention_interval == mine.full_attention_interval &&
          h.conv_elems == mine.conv_elems && h.state_elems == mine.state_elems &&
-         h.kv_row == mine.kv_row &&
+         h.rows_elems == mine.rows_elems && h.kv_row == mine.kv_row &&
          h.indexer_head_dim == mine.indexer_head_dim &&
          h.compress_ratio == mine.compress_ratio && h.hc_dim == mine.hc_dim &&
          h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp &&
@@ -1433,7 +1476,10 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
                   std::uint64_t{h.conv_elems} * sizeof(float), "conv state") ||
           !region(l != nullptr ? l->state : nullptr,
                   std::uint64_t{h.state_elems} * sizeof(float),
-                  "recurrent state")) {
+                  "recurrent state") ||
+          !region(l != nullptr ? l->rows : nullptr,
+                  std::uint64_t{h.rows_elems} * sizeof(float),
+                  "pending recurrent rows")) {
         return 0;
       }
     }
@@ -1530,6 +1576,7 @@ std::uint64_t Executor::SnapshotBytes(const Session& session,
   SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
                                         session.mtp_enabled_, session);
   h.blocks = session.blocks_;
+  h.gdn_rows = session.gdn_rows_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
   h.mtp_residual_valid = session.mtp_.residual_valid;
@@ -1563,6 +1610,7 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
   SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
                                         session.mtp_enabled_, session);
   h.blocks = session.blocks_;
+  h.gdn_rows = session.gdn_rows_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
   h.mtp_residual_valid = session.mtp_.residual_valid;
@@ -1746,6 +1794,7 @@ bool Executor::RestoreSnapshot(Session& session,
       h.mtp_position - h.mtp_blocks * h.compress_ratio >
           session.index_capacity_ ||
       h.hidden_rows > h.position || h.hidden_rows > options_.max_speculative ||
+      h.gdn_rows > kGdnPendingRows || h.gdn_rows > h.position ||
       h.mtp_residual_valid > 1 ||
       (h.mtp_residual_valid != 0 && h.mtp_position == 0) ||
       (h.has_mtp == 0 && (h.mtp_position != 0 || h.hidden_rows != 0 ||
@@ -2010,6 +2059,7 @@ bool Executor::RestoreSnapshot(Session& session,
   session.RestoreVisionLayout(layout, stream_);
   session.position_ = h.position;
   session.blocks_ = h.blocks;
+  session.gdn_rows_ = h.gdn_rows;
   session.mtp_.position = h.mtp_position;
   session.mtp_.blocks = h.mtp_blocks;
   session.mtp_.residual_valid = h.mtp_residual_valid != 0;

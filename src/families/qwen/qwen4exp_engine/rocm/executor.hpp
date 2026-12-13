@@ -198,6 +198,8 @@ private:
     RollbackRows conv_snapshots;   ///< [max_spec-1][kernel-1][channels]
     RollbackRows state_snapshots;  ///< [max_spec-1][v_heads][d][d]
     float* ring{nullptr};          ///< GdnChainWords' update rows of this layer
+    /// Prefill's pending rows (GdnChunked): [kGdnPendingRows][row floats].
+    float* rows{nullptr};
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
@@ -274,6 +276,11 @@ private:
   /// 0. Until then those buffers still hold the verification's last rows;
   /// Executor::MaterializeGdn() applies the rollback for any other reader.
   mutable std::atomic<std::uint32_t> gdn_pending_{0};
+  /// Rows of a prefill pass's last chunk that the recurrent state does not
+  /// hold yet (LinearState::rows, GdnChunked), the same in every layer, or
+  /// 0. A decode or verification pass folds them in first
+  /// (Executor::AdvanceGdnRows); snapshots and checkpoints keep them.
+  std::uint32_t gdn_rows_{0};
   /// The chained recurrent state (GdnChainWords) of decode passes: update
   /// rows from ring slot chain_start_ that the state in memory still lacks,
   /// and the kept rows of the last chained verification's convolution
@@ -706,6 +713,10 @@ public:
   /// synchronizes before it returns.
   [[nodiscard]] bool MaterializeGdnBeside(const Session& session,
                                           std::string* error_msg) const;
+  /// Folds a prefill's pending rows (Session::gdn_rows_) into the recurrent
+  /// state of every layer, before the token recurrence reads it.
+  [[nodiscard]] bool AdvanceGdnRows(Session& session,
+                                    std::string* error_msg) const;
 
   /// Runs the draft block over `tokens` (at most max_batch) at the session's
   /// MTP position. The hidden input of token i is the trunk residual of row
@@ -912,6 +923,7 @@ private:
     struct Layer {
       gufo::mem::StateBufferId conv{0};
       gufo::mem::StateBufferId state{0};
+      gufo::mem::StateBufferId rows{0};
       gufo::mem::StateBufferId k{0};
       gufo::mem::StateBufferId v{0};
       gufo::mem::StateBufferId index_k{0};
@@ -1606,6 +1618,10 @@ private:
   std::uint32_t narrow_batch_{1};
   /// Rows of the set s_ belongs to: the mapped wide set's during a wide pass.
   mutable std::uint32_t scratch_rows_{1};
+  /// The running prefill pass takes the chunked recurrence, after this
+  /// many pending rows (Session::gdn_rows_).
+  mutable bool gdn_chunked_pass_{false};
+  mutable std::uint32_t gdn_pass_pending_{0};
   /// Set while a pass wider than narrow_batch_ is in flight.
   mutable bool wide_pass_running_{false};
   [[nodiscard]] Scratch RowScratch(const Scratch& base,

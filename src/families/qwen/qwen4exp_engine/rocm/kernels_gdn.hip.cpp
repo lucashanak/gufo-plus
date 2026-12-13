@@ -1194,6 +1194,637 @@ __global__ void CopyKernel(const float* src, float* dst, std::size_t count) {
   }
 }
 
+// ---- chunked (WY) prefill recurrence ----------------------------------------
+//
+// Chunks of kGdnChunkRows rows count from the state's chunk start; a pass's
+// virtual row r is pending row r of the chunk for r < pending, else pass row
+// r - pending. Per (value head, chunk), with G the cumulative log-decays of
+// the chunk, beta its write gates and K, Q the normalized keys and queries:
+//   T = (I + tril(diag(beta) e^(G_i - G_j) K K^T, -1))^-1 diag(beta)
+// (GdnChunkPrepKernel, F32, row-ordered forward substitution), then
+// (GdnChunkKernel, F16 WMMA operands, F32 accumulators and state)
+//   W = T (K e^G), U = T V, V' = U - W S^T,
+//   O = (Q e^G) S^T + tril(Q K^T e^(G_i - G_j)) V',
+//   S = e^(G_C) S + V'^T (K e^(G_C - G)).
+// Rows past the live count contribute exact zeros and every reduction over
+// rows runs in row order, so a chunk's row i depends only on its rows up to
+// i: a pass ending inside a chunk gives those rows the bits of a longer one.
+// Measured on gfx1151 (tools/bench/q4_gdn_chunk_bench.hip, Qwen4 shapes):
+// 0.53 us per row per layer at 4,096 and 16,384 rows, against 0.72 and 0.78
+// for the token recurrence (GdnPrefillKernel).
+
+constexpr int kGcC = static_cast<int>(kGdnChunkRows);
+constexpr int kGcD = static_cast<int>(kGdnDim);
+constexpr int kGcWide = kGcD + 8;    // F16 row stride of [32][128] tiles
+constexpr int kGcNarrow = kGcC + 8;  // F16 row stride of [128][32] tiles
+
+/// Where a chunked pass reads its virtual rows.
+struct GdnRowSource {
+  const float* conv;  ///< pass rows [n][channels] (convolved q | k | v)
+  const float* ab;    ///< pass alpha | beta [n][2 * v_heads]
+  const float* rows;  ///< pending rows [pending][row_floats]
+  std::uint32_t pending;
+  std::uint32_t total;  ///< pending + pass rows
+  std::uint32_t k_heads;
+  std::uint32_t v_heads;
+  std::uint32_t channels;
+  std::uint32_t row_floats;
+
+  __device__ __forceinline__ const float* K(int r, int kh) const {
+    return r < static_cast<int>(pending)
+               ? rows + static_cast<std::size_t>(r) * row_floats + kh * kGcD
+               : conv + static_cast<std::size_t>(r - pending) * channels +
+                     (k_heads + kh) * kGcD;
+  }
+  __device__ __forceinline__ const float* V(int r, int h) const {
+    return r < static_cast<int>(pending)
+               ? rows + static_cast<std::size_t>(r) * row_floats +
+                     (k_heads + h) * kGcD
+               : conv + static_cast<std::size_t>(r - pending) * channels +
+                     (2 * k_heads + h) * kGcD;
+  }
+  /// Null for a pending row: its output was written by an earlier pass.
+  __device__ __forceinline__ const float* Q(int r, int kh) const {
+    return r < static_cast<int>(pending)
+               ? nullptr
+               : conv + static_cast<std::size_t>(r - pending) * channels +
+                     kh * kGcD;
+  }
+  __device__ __forceinline__ const float* AB(int r) const {
+    return r < static_cast<int>(pending)
+               ? rows + static_cast<std::size_t>(r) * row_floats +
+                     (k_heads + v_heads) * kGcD
+               : ab + static_cast<std::size_t>(r - pending) * 2 * v_heads;
+  }
+};
+
+/// Most value heads per key head the prep stages (Qwen4-35B: 2).
+constexpr int kGcHeadsPerKey = static_cast<int>(kGdnChunkHeadsPerKey);
+static_assert(kGdnChunkHeadDim == kGdnDim);
+
+/// grid (key heads, chunks): T and G of every value head that shares key
+/// head kh (h = kh + i * k_heads). The key dot products run once, four per
+/// thread in a 2 x 2 block, each over d in order.
+__launch_bounds__(256) __global__
+    void GdnChunkPrepKernel(GdnRowSource src, const float* a, const float* dt,
+                            float eps, float* t_out, float* g_out) {
+  const int kh = blockIdx.x;
+  const int c = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int heads_per_key = static_cast<int>(src.v_heads / src.k_heads);
+  __shared__ float s_k[kGcC][kGcD + 1];
+  __shared__ float s_d[kGcC][kGcC + 1];
+  __shared__ float s_a[kGcHeadsPerKey][kGcC][kGcC + 1];
+  __shared__ float s_g[kGcHeadsPerKey][kGcC];
+  __shared__ float s_beta[kGcHeadsPerKey][kGcC];
+  {
+    const int i = tid / 8;
+    const int seg = tid % 8;
+    const int r = c * kGcC + i;
+    const bool live = r < static_cast<int>(src.total);
+    float kv[16];
+    float ks = 0.0F;
+    const float* krow = live ? src.K(r, kh) : nullptr;
+#pragma unroll
+    for (int e = 0; e < 16; ++e) {
+      kv[e] = live ? krow[seg * 16 + e] : 0.0F;
+      ks = __builtin_fmaf(kv[e], kv[e], ks);
+    }
+    ks += XorLane(ks, 1);
+    ks += XorLane(ks, 2);
+    ks += XorLane(ks, 4);
+    const float inv_k = rsqrtf(ks + eps);
+#pragma unroll
+    for (int e = 0; e < 16; ++e)
+      s_k[i][seg * 16 + e] = kv[e] * inv_k;
+  }
+  if (tid < kGcHeadsPerKey * kGcC) {
+    const int hh = tid / kGcC;
+    const int row = tid % kGcC;
+    if (hh < heads_per_key) {
+      const int h = kh + hh * static_cast<int>(src.k_heads);
+      const int r = c * kGcC + row;
+      const bool live = r < static_cast<int>(src.total);
+      const float* ab = live ? src.AB(r) : nullptr;
+      s_g[hh][row] = live ? a[h] * SoftplusF(ab[h] + dt[h]) : 0.0F;
+      s_beta[hh][row] = live ? SigmoidF(ab[src.v_heads + h]) : 0.0F;
+    }
+  }
+  __syncthreads();
+  if (tid % kGcC == 0 && tid / kGcC < heads_per_key) {
+    const int hh = tid / kGcC;
+    float run = 0.0F;
+    for (int i = 0; i < kGcC; ++i) {
+      run += s_g[hh][i];
+      s_g[hh][i] = run;
+    }
+  }
+  {
+    const int bi = tid / 16;
+    const int bj = tid % 16;
+    if (bj <= bi) {
+      const int i0 = 2 * bi;
+      const int j0 = 2 * bj;
+      float d00 = 0.0F;
+      float d01 = 0.0F;
+      float d10 = 0.0F;
+      float d11 = 0.0F;
+      for (int e = 0; e < kGcD; ++e) {
+        const float a0 = s_k[i0][e];
+        const float a1 = s_k[i0 + 1][e];
+        const float b0 = s_k[j0][e];
+        const float b1 = s_k[j0 + 1][e];
+        d00 = __builtin_fmaf(a0, b0, d00);
+        d01 = __builtin_fmaf(a0, b1, d01);
+        d10 = __builtin_fmaf(a1, b0, d10);
+        d11 = __builtin_fmaf(a1, b1, d11);
+      }
+      s_d[i0][j0] = d00;
+      s_d[i0][j0 + 1] = d01;
+      s_d[i0 + 1][j0] = d10;
+      s_d[i0 + 1][j0 + 1] = d11;
+    }
+  }
+  __syncthreads();
+  for (int p = tid; p < heads_per_key * kGcC * kGcC; p += 256) {
+    const int hh = p / (kGcC * kGcC);
+    const int i = (p / kGcC) % kGcC;
+    const int j = p % kGcC;
+    s_a[hh][i][j] =
+        j < i ? s_beta[hh][i] * __expf(s_g[hh][i] - s_g[hh][j]) * s_d[i][j]
+              : 0.0F;
+  }
+  __syncthreads();
+  if (tid < heads_per_key * kGcC) {
+    const int hh = tid / kGcC;
+    const int h = kh + hh * static_cast<int>(src.k_heads);
+    const int col = tid % kGcC;
+    float tc[kGcC];
+#pragma unroll
+    for (int i = 0; i < kGcC; ++i) {
+      float v = i == col ? 1.0F : 0.0F;
+#pragma unroll
+      for (int j = 0; j < i; ++j)
+        v = __builtin_fmaf(-s_a[hh][i][j], tc[j], v);
+      tc[i] = v;
+    }
+    const std::size_t hc = static_cast<std::size_t>(h) * gridDim.y + c;
+    float* dst = t_out + hc * kGcC * kGcC;
+#pragma unroll
+    for (int i = 0; i < kGcC; ++i)
+      dst[i * kGcC + col] = tc[i] * s_beta[hh][col];
+    g_out[hc * kGcC + col] = s_g[hh][col];
+  }
+}
+
+// Sixteen halves from 16-byte aligned LDS.
+__device__ __forceinline__ v16h GcFrag16(const _Float16* p) {
+  union {
+    v16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+  return cvt.f;
+}
+
+// A (or B) fragment: row (l % 16) of a row-major F16 tile, 16 K values.
+__device__ __forceinline__ v16h GcFragRow(const _Float16* base, int stride,
+                                          int row0, int k0) {
+  const int lane = threadIdx.x & 31;
+  return GcFrag16(base + ((row0 + (lane & 15)) * stride) + k0);
+}
+
+// B fragment of an accumulator tile D[m][n] (lane: n = l % 16,
+// m = 2r + l/16) as rows n with K = m: the halves swap their eight values.
+__device__ __forceinline__ v16h GcFragFromAcc(const v8f& acc) {
+  const int half = (threadIdx.x & 31) >> 4;
+  v16h f;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const float other = XorLane(acc[r], 16);
+    f[2 * r] = static_cast<_Float16>(half ? other : acc[r]);
+    f[2 * r + 1] = static_cast<_Float16>(half ? acc[r] : other);
+  }
+  return f;
+}
+
+// Accumulator tile to a row-major buffer: element (m, n) at m * stride + n.
+template<typename T>
+__device__ __forceinline__ void GcStoreAcc(const v8f& acc, T* base, int stride,
+                                           int m0, int n0) {
+  const int lane = threadIdx.x & 31;
+  const int n = lane & 15;
+  const int half = lane >> 4;
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+    base[(m0 + 2 * r + half) * stride + n0 + n] = static_cast<T>(acc[r]);
+}
+
+struct GdnChunkLds {
+  union {
+    struct {
+      _Float16 khat[kGcC][kGcWide];
+      _Float16 qhat[kGcC][kGcWide];
+    } in;
+    float o[kGcC][kGcD + 4];
+  } u;
+  _Float16 qg[kGcC][kGcWide];
+  _Float16 kt[kGcD][kGcNarrow];  // K e^G, then K e^(G_C - G)
+  _Float16 vt[kGcD][kGcNarrow];
+  _Float16 w[kGcC][kGcWide];
+  _Float16 m[kGcC][kGcNarrow];
+  _Float16 tb[kGcC][kGcNarrow];
+  float g[kGcC];
+};
+
+// Barriers wait for LDS only: a full __syncthreads would also drain the
+// next chunk's loads in flight.
+__device__ __forceinline__ void GcLdsBarrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+  __builtin_amdgcn_s_barrier();
+  asm volatile("" ::: "memory");
+}
+
+/// One chunk's q, k, v (row tid / 8, sixteen values from (tid % 8) * 16),
+/// four values of T and one G, staged in registers.
+struct GdnChunkInputs {
+  float4 q[4];
+  float4 k[4];
+  float4 v[4];
+  float4 tb;
+  float g;
+};
+
+__device__ __forceinline__ void GcLoadChunk(GdnChunkInputs& in,
+                                            const GdnRowSource& src,
+                                            const float* t_in,
+                                            const float* g_in, int h, int kh,
+                                            int c, int n_chunks) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  if (c >= n_chunks)
+    return;
+  const int i = tid / 8;
+  const int seg = tid % 8;
+  // Dead rows read the last live row; they are zeroed at use.
+  const int r = min(c * kGcC + i, static_cast<int>(src.total) - 1);
+  const float* q = src.Q(r, kh);
+  const auto* k = reinterpret_cast<const float4*>(src.K(r, kh) + seg * 16);
+  const auto* v = reinterpret_cast<const float4*>(src.V(r, h) + seg * 16);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    in.q[e] = q != nullptr ? reinterpret_cast<const float4*>(q + seg * 16)[e]
+                           : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    in.k[e] = k[e];
+    in.v[e] = v[e];
+  }
+  const std::size_t hc = static_cast<std::size_t>(h) * n_chunks + c;
+  in.tb = reinterpret_cast<const float4*>(t_in + hc * kGcC * kGcC)[tid];
+  in.g = g_in[hc * kGcC + lane];
+}
+
+__device__ __forceinline__ void GcStoreState(const v8f (&s_acc)[8], float* st,
+                                             int v0) {
+  const int lane = threadIdx.x & 31;
+  const int n = lane & 15;
+  const int half = lane >> 4;
+#pragma unroll
+  for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      st[(v0 + n) * kGcD + kt * 16 + 2 * r + half] = s_acc[kt][r];
+}
+
+/// grid (value heads), 256 threads (eight waves; wave w owns value rows
+/// 16w..16w+15 of the state as F32 WMMA accumulators). `n_chunks` covers
+/// every virtual row. The last chunk advances the state only when it is
+/// whole or `advance_tail` is set. Rows from `src.pending` on go to the
+/// epilogue (z row r - pending); a checkpoint ending after pass row t
+/// receives the state at the start of the chunk holding virtual row
+/// pending + t.
+__launch_bounds__(256) __global__
+    void GdnChunkKernel(GdnRowSource src, const float* t_in, const float* g_in,
+                        const float* z, std::uint32_t z_stride,
+                        const float* norm_w, float* state, float* out,
+                        void* out_q8, __half* out_half, void* out_q8_1,
+                        std::uint32_t out_half_stride, std::uint32_t n_chunks,
+                        bool advance_tail, float eps,
+                        GdnCheckpoint checkpoint) {
+  extern __shared__ __attribute__((aligned(16))) unsigned char gc_lds_raw[];
+  GdnChunkLds& L = *reinterpret_cast<GdnChunkLds*>(gc_lds_raw);
+  const int h = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int kh = h % static_cast<int>(src.k_heads);
+  const int v0 = wave * 16;
+  const int total = static_cast<int>(src.total);
+  const int pending = static_cast<int>(src.pending);
+  const std::uint32_t v_heads = src.v_heads;
+  float* const st_head = state + static_cast<std::size_t>(h) * kGcD * kGcD;
+
+  v8f s_acc[8];
+  {
+    const int n = lane & 15;
+    const int half = lane >> 4;
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+      for (int r = 0; r < 8; ++r)
+        s_acc[kt][r] = st_head[(v0 + n) * kGcD + kt * 16 + 2 * r + half];
+  }
+  float nw[4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r)
+    nw[r] = norm_w != nullptr ? norm_w[r * 32 + lane] : 0.0F;
+  const auto save_checkpoints = [&](int c) {
+    for (std::uint32_t i = 0; i < checkpoint.count; ++i) {
+      if (checkpoint.state[i] == nullptr ||
+          (pending + static_cast<int>(checkpoint.tokens[i])) / kGcC != c)
+        continue;
+      GcStoreState(
+          s_acc,
+          checkpoint.state[i] + static_cast<std::size_t>(h) * kGcD * kGcD, v0);
+    }
+  };
+
+  GdnChunkInputs in;
+  GcLoadChunk(in, src, t_in, g_in, h, kh, 0, static_cast<int>(n_chunks));
+  for (int c = 0; c < static_cast<int>(n_chunks); ++c) {
+    save_checkpoints(c);
+    const int live_rows = min(kGcC, total - c * kGcC);
+    const bool advance = live_rows == kGcC || advance_tail;
+    // T and G go to LDS, the rows are normalized and stored straight from
+    // the staging registers, then the next chunk's loads go out. This
+    // chunk's z rows load now and land during the WMMAs.
+    if (tid < kGcC)
+      L.g[tid] = in.g;
+    {
+      const int p = tid * 4;
+      L.tb[p / kGcC][p % kGcC] = static_cast<_Float16>(in.tb.x);
+      L.tb[p / kGcC][p % kGcC + 1] = static_cast<_Float16>(in.tb.y);
+      L.tb[p / kGcC][p % kGcC + 2] = static_cast<_Float16>(in.tb.z);
+      L.tb[p / kGcC][p % kGcC + 3] = static_cast<_Float16>(in.tb.w);
+    }
+    float zc[4][4];
+#pragma unroll
+    for (int x = 0; x < 4; ++x) {
+      const int r = c * kGcC + wave * 4 + x;
+      const bool emit = z != nullptr && r >= pending && r < total;
+#pragma unroll
+      for (int q = 0; q < 4; ++q)
+        zc[x][q] = emit ? z[static_cast<std::size_t>(r - pending) * z_stride +
+                            h * kGcD + q * 32 + lane]
+                        : 0.0F;
+    }
+    GcLdsBarrier();
+    const float g_last = L.g[live_rows - 1];
+    {
+      const int i = tid / 8;
+      const int seg = tid % 8;
+      const bool live = i < live_rows;
+      const float lv = live ? 1.0F : 0.0F;
+      float qs = 0.0F;
+      float ks = 0.0F;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float4 a4 = in.q[e];
+        const float4 b4 = in.k[e];
+        qs = __builtin_fmaf(a4.x, a4.x, qs);
+        qs = __builtin_fmaf(a4.y, a4.y, qs);
+        qs = __builtin_fmaf(a4.z, a4.z, qs);
+        qs = __builtin_fmaf(a4.w, a4.w, qs);
+        ks = __builtin_fmaf(b4.x, b4.x, ks);
+        ks = __builtin_fmaf(b4.y, b4.y, ks);
+        ks = __builtin_fmaf(b4.z, b4.z, ks);
+        ks = __builtin_fmaf(b4.w, b4.w, ks);
+      }
+      qs += XorLane(qs, 1);
+      ks += XorLane(ks, 1);
+      qs += XorLane(qs, 2);
+      ks += XorLane(ks, 2);
+      qs += XorLane(qs, 4);
+      ks += XorLane(ks, 4);
+      const float inv_k = rsqrtf(ks + eps) * lv;
+      const float q_scale =
+          rsqrtf(qs + eps) * rsqrtf(static_cast<float>(kGcD)) * lv;
+      const float eg = live ? __expf(L.g[i]) : 0.0F;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float4 a4 = in.q[e];
+        const float4 b4 = in.k[e];
+        const float4 d4 = in.v[e];
+        const float qq[4] = {a4.x, a4.y, a4.z, a4.w};
+        const float kk[4] = {b4.x, b4.y, b4.z, b4.w};
+        const float vv[4] = {d4.x, d4.y, d4.z, d4.w};
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+          const int d = seg * 16 + 4 * e + f;
+          const float kn = kk[f] * inv_k;
+          const float qn = qq[f] * q_scale;
+          L.u.in.khat[i][d] = static_cast<_Float16>(kn);
+          L.u.in.qhat[i][d] = static_cast<_Float16>(qn);
+          L.qg[i][d] = static_cast<_Float16>(qn * eg);
+          L.kt[d][i] = static_cast<_Float16>(kn * eg);
+          L.vt[d][i] = static_cast<_Float16>(vv[f] * lv);
+        }
+      }
+    }
+    GcLoadChunk(in, src, t_in, g_in, h, kh, c + 1, static_cast<int>(n_chunks));
+    GcLdsBarrier();
+    if (wave < 4) {
+      const int mt = wave >> 1;
+      const int nt = wave & 1;
+      v8f acc = {};
+#pragma unroll
+      for (int ks = 0; ks < kGcD / 16; ++ks)
+        acc =
+            Wmma(GcFragRow(&L.u.in.qhat[0][0], kGcWide, mt * 16, ks * 16),
+                 GcFragRow(&L.u.in.khat[0][0], kGcWide, nt * 16, ks * 16), acc);
+      const int n = lane & 15;
+      const int half = lane >> 4;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int i = mt * 16 + 2 * r + half;
+        const int j = nt * 16 + n;
+        L.m[i][j] = static_cast<_Float16>(
+            j <= i ? acc[r] * __expf(L.g[i] - L.g[j]) : 0.0F);
+      }
+    } else {
+#pragma unroll
+      for (int x = 0; x < 4; ++x) {
+        const int tile = (wave - 4) * 4 + x;
+        const int mt = tile >> 3;
+        const int nt = tile & 7;
+        v8f acc = {};
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks)
+          acc = Wmma(GcFragRow(&L.tb[0][0], kGcNarrow, mt * 16, ks * 16),
+                     GcFragRow(&L.kt[0][0], kGcNarrow, nt * 16, ks * 16), acc);
+        GcStoreAcc(acc, &L.w[0][0], kGcWide, mt * 16, nt * 16);
+      }
+    }
+    GcLdsBarrier();
+    for (int p = tid; p < kGcC * kGcD; p += 256) {
+      const int j = p / kGcD;
+      const int d = p % kGcD;
+      const float decay = j < live_rows ? __expf(g_last - L.g[j]) : 0.0F;
+      L.kt[d][j] =
+          static_cast<_Float16>(static_cast<float>(L.u.in.khat[j][d]) * decay);
+    }
+    // Each state B fragment is built once and feeds both W S^T and Qg S^T
+    // for both row tiles.
+    v8f ws[2] = {};
+    v8f oq[2] = {};
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      const v16h sf = GcFragFromAcc(s_acc[kt]);
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        ws[mt] =
+            Wmma(GcFragRow(&L.w[0][0], kGcWide, mt * 16, kt * 16), sf, ws[mt]);
+        oq[mt] =
+            Wmma(GcFragRow(&L.qg[0][0], kGcWide, mt * 16, kt * 16), sf, oq[mt]);
+      }
+    }
+    v8f vp[2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      v8f u = {};
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks)
+        u = Wmma(GcFragRow(&L.tb[0][0], kGcNarrow, mt * 16, ks * 16),
+                 GcFragRow(&L.vt[0][0], kGcNarrow, v0, ks * 16), u);
+#pragma unroll
+      for (int r = 0; r < 8; ++r)
+        vp[mt][r] = u[r] - ws[mt][r];
+    }
+    const v16h vp_frag[2] = {GcFragFromAcc(vp[0]), GcFragFromAcc(vp[1])};
+    v8f o[2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      v8f acc = oq[mt];
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks)
+        acc = Wmma(GcFragRow(&L.m[0][0], kGcNarrow, mt * 16, ks * 16),
+                   vp_frag[ks], acc);
+      o[mt] = acc;
+    }
+    GcLdsBarrier();
+    if (advance) {
+      const float decay_c = __expf(g_last);
+#pragma unroll
+      for (int kt = 0; kt < 8; ++kt) {
+        v8f acc;
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+          acc[r] = s_acc[kt][r] * decay_c;
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks)
+          acc = Wmma(GcFragRow(&L.kt[0][0], kGcNarrow, kt * 16, ks * 16),
+                     vp_frag[ks], acc);
+        s_acc[kt] = acc;
+      }
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+      GcStoreAcc(o[mt], &L.u.o[0][0], kGcD + 4, mt * 16, v0);
+    GcLdsBarrier();
+    if (z != nullptr) {
+#pragma unroll
+      for (int x = 0; x < 4; ++x) {
+        const int r = c * kGcC + wave * 4 + x;
+        if (r >= pending && r < total) {
+          float v[4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            v[q] = L.u.o[wave * 4 + x][q * 32 + lane];
+          GdnEpilogueRow(v, zc[x], nw,
+                         static_cast<std::size_t>(r - pending) * v_heads + h,
+                         lane, v_heads, eps, out, out_q8, out_half, out_q8_1,
+                         out_half_stride);
+        }
+      }
+    }
+    GcLdsBarrier();
+  }
+  save_checkpoints(static_cast<int>(n_chunks));
+  GcStoreState(s_acc, st_head, v0);
+}
+
+/// Copies virtual rows [first, first + count) of `src` into pending rows
+/// [0, count) of `dst`; grid (row floats / 256 rounded up, count). A row
+/// already in place (dst is the source's pending buffer at the same index)
+/// is skipped.
+__global__ void GdnPendingCopyKernel(GdnRowSource src, float* dst,
+                                     std::uint32_t first) {
+  const std::uint32_t j = blockIdx.y;
+  const std::uint32_t r = first + j;
+  if (dst == src.rows && r == j && r < src.pending)
+    return;
+  const std::uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t kv = (src.k_heads + src.v_heads) * kGdnDim;
+  if (e >= src.row_floats)
+    return;
+  float value;
+  if (r < src.pending) {
+    value = src.rows[static_cast<std::size_t>(r) * src.row_floats + e];
+  } else {
+    const std::size_t p = r - src.pending;
+    value = e < kv ? src.conv[p * src.channels + src.k_heads * kGdnDim + e]
+                   : src.ab[p * 2 * src.v_heads + (e - kv)];
+  }
+  dst[static_cast<std::size_t>(j) * src.row_floats + e] = value;
+}
+
+/// Prep, recurrence and pending-row copies of one chunked pass (see
+/// GdnChunked). Returns false when the shape is not the chunked one.
+bool LaunchGdnChunked(const GdnRowSource& src, const float* a, const float* dt,
+                      const float* z, std::uint32_t z_stride,
+                      const float* norm_w, float* state, float* out,
+                      void* out_q8, __half* out_half, void* out_q8_1,
+                      std::uint32_t out_half_stride, bool advance_tail,
+                      float eps, const GdnCheckpoint& checkpoint,
+                      const GdnChunked& chunked, float* rows_out,
+                      hipStream_t stream) {
+  if (src.total == 0 || src.v_heads % src.k_heads != 0 ||
+      src.v_heads / src.k_heads > kGcHeadsPerKey || chunked.t == nullptr ||
+      chunked.g == nullptr)
+    return false;
+  const std::uint32_t n_chunks =
+      (src.total + kGdnChunkRows - 1) / kGdnChunkRows;
+  hipLaunchKernelGGL(GdnChunkPrepKernel, dim3(src.k_heads, n_chunks), dim3(256),
+                     0, stream, src, a, dt, eps, chunked.t, chunked.g);
+  static const bool lds_ready = [] {
+    return hipFuncSetAttribute(reinterpret_cast<const void*>(&GdnChunkKernel),
+                               hipFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(sizeof(GdnChunkLds))) ==
+           hipSuccess;
+  }();
+  if (!lds_ready)
+    return false;
+  hipLaunchKernelGGL(GdnChunkKernel, dim3(src.v_heads), dim3(256),
+                     sizeof(GdnChunkLds), stream, src, chunked.t, chunked.g, z,
+                     z_stride, norm_w, state, out, out_q8, out_half, out_q8_1,
+                     out_half_stride, n_chunks, advance_tail, eps, checkpoint);
+  const dim3 copy_blocks((src.row_floats + 255) / 256);
+  const auto copy = [&](float* dst, std::uint32_t end) {
+    const std::uint32_t first = end / kGdnChunkRows * kGdnChunkRows;
+    if (dst == nullptr || end == first)
+      return;
+    hipLaunchKernelGGL(GdnPendingCopyKernel, dim3(copy_blocks.x, end - first),
+                       dim3(256), 0, stream, src, dst, first);
+  };
+  // Checkpoints read the incoming pending rows: copy them before the pass's
+  // own rows replace those.
+  for (std::uint32_t i = 0; i < checkpoint.count; ++i)
+    copy(checkpoint.rows[i], src.pending + checkpoint.tokens[i]);
+  if (!advance_tail)
+    copy(rows_out, src.total);
+  return true;
+}
+
 }  // namespace
 
 /// Most value heads whose decays and betas GdnDecodeFusedKernel stages.
@@ -1602,6 +2233,31 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
   }
 }
 
+bool GdnAdvancePending(float* state, const float* rows, std::uint32_t pending,
+                       float* t, float* g, const float* a, const float* dt,
+                       std::uint32_t k_heads, std::uint32_t v_heads,
+                       std::uint32_t d, float eps, hipStream_t stream) {
+  if (pending == 0)
+    return true;
+  if (d != kGdnDim || pending > kGdnPendingRows)
+    return false;
+  const GdnRowSource src{nullptr,
+                         nullptr,
+                         rows,
+                         pending,
+                         pending,
+                         k_heads,
+                         v_heads,
+                         2 * k_heads * d + v_heads * d,
+                         GdnPendingRowFloats(k_heads, v_heads, d)};
+  GdnChunked scratch;
+  scratch.t = t;
+  scratch.g = g;
+  return LaunchGdnChunked(src, a, dt, nullptr, 0, nullptr, state, nullptr,
+                          nullptr, nullptr, nullptr, 0, true, eps,
+                          GdnCheckpoint{}, scratch, nullptr, stream);
+}
+
 std::size_t GdnFusedStateBytes() {
   return sizeof(GdnFusedState);
 }
@@ -1697,22 +2353,26 @@ void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
                      destination, tokens, channels, history_rows);
 }
 
-bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
-                   std::uint32_t z_stride, const float* alpha_beta,
-                   const float* conv_w, const float* a, const float* dt,
-                   const float* norm_w, float* conv_state, float* conv_scratch,
-                   float* qn, float* kn, float* raw, float* state, float* out,
-                   void* out_q8, RollbackRows state_snapshots,
-                   RollbackRows conv_snapshots, std::uint32_t n_tokens,
-                   std::uint32_t k_heads, std::uint32_t v_heads,
-                   std::uint32_t d, std::uint32_t kernel, bool row_split,
-                   bool convolved, float eps, hipStream_t stream,
-                   __half* out_half, GdnCheckpoint checkpoint,
-                   std::uint32_t out_half_stride, void* out_q8_1,
-                   hipEvent_t z_ready, void* fused_state,
-                   GdnAlphaBeta projection, GdnPending pending) {
+bool GatedDeltaNet(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_q8, RollbackRows state_snapshots,
+    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    std::uint32_t v_heads, std::uint32_t d, std::uint32_t kernel,
+    bool row_split, bool convolved, float eps, hipStream_t stream,
+    __half* out_half, GdnCheckpoint checkpoint, std::uint32_t out_half_stride,
+    void* out_q8_1, hipEvent_t z_ready, void* fused_state,
+    GdnAlphaBeta projection, GdnPending pending, const GdnChunked* chunked) {
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
+  // The chunked recurrence runs only on the prefill route below.
+  if (chunked != nullptr &&
+      !(row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr &&
+        fused_state == nullptr && pending.keep == nullptr &&
+        pending.ring == nullptr))
+    return false;
   const bool saved_history = !convolved && kernel == kSsmConvTaps &&
                              n_tokens <= kSsmConvTokensPerThread;
   for (std::uint32_t i = 0; i < checkpoint.count; ++i)
@@ -1824,6 +2484,21 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     if (z_ready != nullptr &&
         hipStreamWaitEvent(stream, z_ready, 0) != hipSuccess)
       return false;
+    if (chunked != nullptr) {
+      const GdnRowSource src{conv_scratch,
+                             alpha_beta,
+                             chunked->rows,
+                             chunked->pending,
+                             chunked->pending + n_tokens,
+                             k_heads,
+                             v_heads,
+                             channels,
+                             GdnPendingRowFloats(k_heads, v_heads, d)};
+      return LaunchGdnChunked(src, a, dt, z, z_stride, norm_w, state, out,
+                              out_q8, out_half, out_q8_1_rows, out_half_stride,
+                              false, eps, checkpoint, *chunked, chunked->rows,
+                              stream);
+    }
     const auto launch = [&](auto kernel) {
       hipLaunchKernelGGL(kernel, dim3(v_heads), dim3(kGdnPrefillWaves * 32), 0,
                          stream, conv_scratch, alpha_beta, a, dt, z, z_stride,

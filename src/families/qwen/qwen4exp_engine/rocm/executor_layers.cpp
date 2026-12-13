@@ -1379,6 +1379,22 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                         c.ssm_head_dim == 128 &&
                         l.ssm_out.type == GgmlType::kQ8_0 &&
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
+  // A prefill pass takes the chunked recurrence (GdnChunked); T and G use
+  // the scratch the token recurrence's split route leaves unused.
+  GdnChunked chunked;
+  const bool chunk =
+      gdn_chunked_pass_ && prefill_phase && !speculative && s.rows != nullptr;
+  if (chunk) {
+    const std::size_t rows = std::size_t{gdn_pass_pending_} + n_tokens;
+    if (GdnChunkScratchT(rows, heads.ssm_v) >
+            std::size_t{scratch_rows_} * heads.SsmValueDim() ||
+        GdnChunkScratchG(rows, heads.ssm_v) >
+            std::size_t{scratch_rows_} * heads.ssm_k * heads.ssm_dim) {
+      AssignError(error_msg, "chunked recurrence scratch is too small");
+      return false;
+    }
+    chunked = {s.rows, gdn_pass_pending_, s_.gdn_raw, s_.qn};
+  }
   if (!GatedDeltaNet(
           qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
           l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
@@ -1389,8 +1405,9 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
           heads.ssm_k, heads.ssm_v, heads.ssm_dim, c.ssm_conv_kernel,
           MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps, stream_,
           out_half, checkpoint, half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr,
-          z_ready, n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr,
-          alpha_beta, PendingFor(s))) {
+          z_ready, n_tokens <= kVecBatch && !chunk ? gdn_fused_state_ : nullptr,
+          alpha_beta, chunk ? GdnPending{} : PendingFor(s),
+          chunk ? &chunked : nullptr)) {
     AssignError(error_msg, "DeltaNet launch failed");
     return false;
   }
