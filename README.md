@@ -53,7 +53,7 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
 
 The first four scores use the suite's original answer keys. `fork/v041-drafter` produces byte-identical outputs to the Flash-Next and Ornith runs.
 
-¹ Scored with the corrected keys (148 questions), on `fork/v041-loomport`. `fork/v041` scored the same 95.3 (141/148) with 68,466 tokens in 559 s, and the same questions failed on both. The model scored 96.6 on `fork/v040`. The difference is greedy output that changed with upstream's numerics (#1674, #1712, #1754); the per-question changes look like trajectory noise. With the chunked GDN prefill the branch scored 93.2 (138/148, 64,575 tokens): five answers were lost and two gained. Rewording those borderline questions in four whitespace-only ways flips the previous build's greedy answer as often (39 of 54 perturbed answers against 40 of 54), so I read the drop as greedy noise; the KL gate passes.
+¹ Scored with the corrected keys (148 questions), on `fork/v041-loomport`. `fork/v041` scored the same 95.3 (141/148) with 68,466 tokens in 559 s, and the same questions failed on both. The model scored 96.6 on `fork/v040`. The difference is greedy output that changed with upstream's numerics (#1674, #1712, #1754); the per-question changes look like trajectory noise. With the chunked GDN prefill the branch scored 93.2 (138/148, 64,575 tokens): five answers were lost and two gained. On 18 borderline questions reworded in three whitespace-only ways, the previous build passes 39 of 54 and this one 40 of 54, and the previous build's own greedy answer changes in 18 of the 54 rewordings (none on six control questions), so I read the drop as greedy noise; the KL gate passes.
 
 ## Upstream status
 
