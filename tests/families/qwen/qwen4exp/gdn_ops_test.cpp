@@ -1627,8 +1627,8 @@ int main() {
     CheckSplitPasses(1031, SplitOutput::kHalf, {1U, 2U, 3U, 4U, 5U, 515U});
     CheckChunkedPasses(99, SplitOutput::kF32,
                        {1U, 31U, 32U, 33U, 63U, 64U, 98U});
-    CheckChunkedPasses(99, SplitOutput::kHalf, {5U, 40U, 91U});
-    CheckChunkedPasses(99, SplitOutput::kQ8, {5U, 40U, 91U});
+    CheckChunkedPasses(99, SplitOutput::kHalf, {1U, 3U, 5U, 40U, 91U});
+    CheckChunkedPasses(99, SplitOutput::kQ8, {1U, 3U, 5U, 40U, 91U});
     CheckChunkedPasses(1031, SplitOutput::kHalf, {1U, 2U, 31U, 513U, 1000U});
     CheckChunkedPasses(20, SplitOutput::kF32, {1U, 7U, 19U});
     return 0;

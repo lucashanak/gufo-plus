@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp"
@@ -152,6 +153,33 @@ int main(int argc, char** argv) {
     }
     std::printf("chunked vs GdnPrefillKernel, 4096 rows: relative RMS %.3e\n",
                 std::sqrt(num / std::max(den, 1e-30)));
+  }
+
+  // Split contract: a pass of `prefix` rows gives its rows the bytes of a
+  // 40-row pass from the same state (no pending rows).
+  {
+    const auto pass = [&](std::uint32_t rows) {
+      reset();
+      Check(hipMemset(out, 0, std::size_t{max_rows} * kZ * sizeof(__half)),
+            "clear");
+      const GdnRowSource src{conv,    alpha_beta, pending_rows,
+                             0,       rows,       kKHeads,
+                             kVHeads, kChannels,  row_floats};
+      const GdnChunked c{pending_rows, 0, t_buf, g_buf};
+      LaunchGdnChunked(src, a, dt, z, kZ, norm_w, state, nullptr, nullptr, out,
+                       nullptr, 0, false, kEps, GdnCheckpoint{}, c, nullptr,
+                       nullptr);
+      Check(hipDeviceSynchronize(), "split pass");
+      return Download(out, std::size_t{rows} * kZ);
+    };
+    const auto whole = pass(40);
+    for (const std::uint32_t prefix : {1U, 2U, 3U, 4U, 5U, 17U, 31U}) {
+      const auto head = pass(prefix);
+      const bool same = std::memcmp(head.data(), whole.data(),
+                                    head.size() * sizeof(__half)) == 0;
+      std::printf("split contract, %2u of 40 rows: %s\n", prefix,
+                  same ? "identical" : "DIFFERENT");
+    }
   }
 
   hipEvent_t start = nullptr, stop = nullptr;
