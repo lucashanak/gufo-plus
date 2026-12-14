@@ -75,19 +75,23 @@ std::optional<ResolvedReasoningBudget> ResolveReasoningBudget(
                               request.speculative + "'");
 }
 
-/// The drafter a request that chose none decodes with. A sampled request
-/// drafts with DFlash2 when the runner offers it: sampled MTP keeps
-/// noticeably fewer proposals per verification (Qwen4: 1.3-1.7 against
-/// 2.0-2.2 tokens per step at C4/C8). Greedy requests keep the server's own
-/// drafter, so their output never depends on this choice; it would not
-/// anyway, since verification over the full vocabulary decides every greedy
-/// token. A sampled request still reproduces for a fixed seed: the choice
-/// reads only its own sampling settings and the loaded drafters, never load.
+/// The drafter a request that chose none decodes with (DefaultsToDflash2).
+/// Sampled MTP keeps noticeably fewer proposals per verification (Qwen4:
+/// 1.3-1.7 against 2.0-2.2 tokens per step at C4/C8). With greedy decoding
+/// the drafters propose about as well, and DFlash2's cheaper step wins while
+/// the request thinks (Qwen4 swapctl IQ suite, thinking on: C1 decode +6.4 %,
+/// C8 suite time -5.3 %), but not on greedy text output (thinking off: C1 and
+/// C8 -3 %, Czech -19 %). Verification over the full vocabulary decides every
+/// greedy token, so the choice never changes greedy output; a sampled request
+/// still reproduces for a fixed seed, as the choice reads only the request and
+/// the loaded drafters, never load.
 /// Returns the routed copy, or nothing when the request keeps its drafter.
-[[maybe_unused]] std::optional<ChatRequest> RouteSampledDrafter(
+[[maybe_unused]] std::optional<ChatRequest> RouteDefaultDrafter(
     const ChatRequest& request, const TextModelRunner& runner,
     const sampling::SamplingConfig& sampling) {
-  if (!request.speculative.empty() || !sampling.uses_random_sampling())
+  if (!request.speculative.empty() ||
+      !DefaultsToDflash2(sampling.uses_random_sampling(),
+                         runner.InitialOutputState(request)))
     return std::nullopt;
   const auto offered = runner.Descriptor().capabilities.request_drafters;
   if (std::ranges::find(offered, std::string_view("dflash2")) == offered.end())
@@ -98,6 +102,12 @@ std::optional<ResolvedReasoningBudget> ResolveReasoningBudget(
 }
 
 }  // namespace
+
+bool DefaultsToDflash2(
+    bool samples, TextGenerationBackend::InitialOutputState initial) noexcept {
+  return samples ||
+         initial == TextGenerationBackend::InitialOutputState::kReasoning;
+}
 
 std::size_t CountReasoningTokens(
     std::string_view text, std::span<const std::size_t> ends,
@@ -696,8 +706,8 @@ InferenceBackend::Result InferenceBackend::chat(
     return {};
   }
   CheckRequestDrafter(request, state->scheduler->runner());
-  const auto routed = RouteSampledDrafter(request, state->scheduler->runner(),
-                                          sampling_config);
+  const auto routed =
+      RouteDefaultDrafter(request, state->scheduler->runner(), sampling_config);
   const auto& drafted = routed ? *routed : request;
   auto effective_sampling = sampling_config;
   auto constrained = ConstrainChatRequest(drafted, state->scheduler->runner(),
@@ -789,8 +799,8 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   }
 
   CheckRequestDrafter(request, state->scheduler->runner());
-  const auto routed = RouteSampledDrafter(request, state->scheduler->runner(),
-                                          sampling_config);
+  const auto routed =
+      RouteDefaultDrafter(request, state->scheduler->runner(), sampling_config);
   const auto& drafted = routed ? *routed : request;
   auto effective_sampling = sampling_config;
   std::optional<sampling::JsonConstraint::ToolFormat> tool_format;
