@@ -53,10 +53,13 @@ A fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix Halo (`gfx1151`
 | Qwen3.8 Flash-Next, v3 recipe | 95.3 | 1,361 s | 133,578 |
 | Halogen (closed source), same machine | 95.3 | 1,789 s | 136,589 |
 | Qwen4-35B-A3B UD-Q4_K_XL ¹ | 95.3 | 506 s | 68,237 |
+| Swift-Qwen4-35B-A3B Q4_K_XL ² | 95.9 | 381 s | 53,617 |
 
 The first four scores use the suite's original answer keys. `fork/v041-drafter` produces byte-identical outputs to the Flash-Next and Ornith runs.
 
 ¹ Scored with the corrected keys (148 questions), on `fork/v041-loomport`. `fork/v041` scored the same 95.3 (141/148) with 68,466 tokens in 559 s, and the same questions failed on both. The model scored 96.6 on `fork/v040`. The difference is greedy output that changed with upstream's numerics (#1674, #1712, #1754); the per-question changes look like trajectory noise. With the chunked GDN prefill the branch scored 93.2 (138/148, 64,575 tokens): five answers were lost and two gained. On 18 borderline questions reworded in three whitespace-only ways, the previous build passes 39 of 54 and this one 40 of 54, and the previous build's own greedy answer changes in 18 of the 54 rewordings (none on six control questions), so I read the drop as greedy noise; the KL gate passes.
+
+² [ukisai/Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B), a fine-tune that thinks in fewer tokens, scored with the corrected keys (142/148) on `fork/v041-loomport` 04a6a415; it serves Qwen4 here since 2026-12-15. On the same build, UD-Q4_K_XL scored 93.9 (139/148, 64,562 tokens, 443 s). Engine speed is the same for both weights (8-session decode 158 vs 157 tok/s, 31K prefill 3,181 vs 3,186 tok/s). On 22 borderline questions, each asked in four whitespace variants, Swift passes 69 of 92 and UD-Q4_K_XL 68, with 21 % fewer tokens, so I read the IQ gap as noise and the token saving as real. The agentic score is the same (75.0, 4.0 turns).
 
 ## Upstream status
 
