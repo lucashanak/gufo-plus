@@ -22,6 +22,7 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/serving/text/continuation_types.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
+#include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_publication_wait.hpp"
 
 namespace gufo::server {
@@ -228,6 +229,8 @@ public:
   /// wait for the disk write `waited_checkpoint`
   /// (TextPendingPublication::checkpoint_id): pass it only when the caller
   /// already waited for that write as long as it is worth, or 0.
+  /// `shared_prefix_tokens` ends the prefix new prompts are expected to
+  /// repeat, such as a leading system message (TextPreparedPrompt), or 0.
   [[nodiscard]] Request Acquire(
       std::vector<TextRunnerToken> prompt,
       const sampling::SamplingConfig& sampling,
@@ -236,7 +239,8 @@ public:
       bool reuse_prompt = true, std::size_t cache_prefix_tokens = 0,
       bool stop_at_eos = true, bool persist = true,
       StateTicket* state = nullptr, const RestoreCopyRunner& run_copies = {},
-      std::uint64_t waited_checkpoint = 0, bool capture = true);
+      std::uint64_t waited_checkpoint = 0, bool capture = true,
+      RequestLora lora = {}, std::size_t shared_prefix_tokens = 0);
 
   /// Whether sessions share their demand-mapped state (#715): more sessions
   /// are configured at full context than fit at once. Each request then
@@ -299,9 +303,11 @@ public:
   /// the frontier (#1154). Moves `cache_prefix_tokens` with the rewrite, and
   /// image positions through `TextPromptContext::Realigned` (#1539).
   /// `chat_template` allows whitespace the template trimmed from the edges of
-  /// a reply.
+  /// a reply. A non-empty `selection`, an adapter selection's input identity,
+  /// selects frontiers that ran it.
   bool AlignToLiveFrontier(std::vector<TextRunnerToken>& prompt,
                            std::shared_ptr<const TextPromptContext>& context,
+                           const std::vector<std::uint8_t>& selection,
                            std::size_t& cache_prefix_tokens,
                            bool chat_template) const;
 
@@ -310,18 +316,28 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+/// Whether `runner`'s model writes Qwen tool values without framing newlines
+/// for `request`: its ToolGrammarSyntax spells them
+/// `<parameter=K>V</parameter>`, as MiMo's template does, rather than Qwen's
+/// `<parameter=K>\nV\n</parameter>`.
+[[nodiscard]] bool QwenVerbatimValues(const TextModelRunner& runner,
+                                      const ChatRequest& request);
+
 /// Build output constraints and attach server-authored instructions as framing,
 /// preserving client message content and the model's native prompt layout.
 /// `tool_format` receives the built-in format the request was constrained
 /// with (none for a provider syntax) and `tool_dialect` the runner's dialect
 /// identity, which the response parsers select by. Throws
 /// std::invalid_argument for an identity that is neither built in nor
-/// registered.
+/// registered. `initial_override` replaces runner.InitialOutputState(request),
+/// for a TP2 worker that rebuilds rank 0's constraint without the request's
+/// messages.
 [[nodiscard]] std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format = nullptr,
-    std::string* tool_dialect = nullptr);
+    std::string* tool_dialect = nullptr,
+    std::optional<InitialOutputState> initial_override = std::nullopt);
 
 }  // namespace gufo::server
 

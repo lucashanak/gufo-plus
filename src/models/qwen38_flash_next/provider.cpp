@@ -25,11 +25,12 @@ int RunFlashNextChat(const ext::TextPromptOptions& opt,
 }  // namespace gufo::models::qwen38_flash_next
 
 void qwen38_flash_next_provider_register(gufo::ext::Registry& registry) {
-  registry.AddProvider(gufo::ext::generated::extension_qwen38_flash_next::
-                           kProvider_flash_next_q4);
+  const auto& provider = gufo::ext::generated::extension_qwen38_flash_next::
+      kProvider_flash_next_q4;
+  registry.AddProvider(provider);
 #if defined(ENGINE_ENABLE_HIP)
   registry.AddTextProvider({
-      .id = "flash-next-q4",
+      .id = provider.id,
       .probe = &gufo::models::qwen38_flash_next::ProbeFlashNext,
       .probe_gguf = &gufo::models::qwen38_flash_next::ProbeFlashNextGguf,
       .create = &gufo::models::qwen38_flash_next::CreateQwenFlashNextTextRunner,

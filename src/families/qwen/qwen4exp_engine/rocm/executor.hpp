@@ -8,10 +8,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/experimental/host_allocations.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/session_mode.hpp>
@@ -40,6 +40,9 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/vision/device_input.hpp"
 
+namespace gufo::models::qwen4exp {
+class Session;
+}  // namespace gufo::models::qwen4exp
 namespace gufo::models::qwen4exp::rocm {
 class Executor;
 }  // namespace gufo::models::qwen4exp::rocm
@@ -53,14 +56,7 @@ struct DefaultStagesImpl {
 
 namespace gufo::models::qwen4exp::rocm {
 
-/// Completion count of Executor::WaitAsleep's host functions.
-struct HostWake {
-  std::mutex mutex;
-  std::condition_variable ready;
-  std::uint64_t armed{0};  ///< host functions queued (waiting thread only)
-  std::uint64_t done{0};   ///< host functions run
-};
-
+class Session;
 class SnapshotAllocator;
 struct ArgmaxCandidate;
 struct SnapshotHeader;
@@ -137,15 +133,14 @@ public:
   Session& operator=(const Session&) = delete;
 
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
-  /// This speculative session drafts with the DFlash2 drafter.
-  [[nodiscard]] bool dflash_enabled() const noexcept { return dflash_enabled_; }
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
   }
   /// Drops every token; the next Forward starts at position 0. Cache slot
-  /// reassignment may retain bounded MTP scratch and its recorded graphs.
-  void Reset(bool reuse_mtp = false);
+  /// reassignment may retain the bounded speculative scratch (MTP or
+  /// DFlash2 rollback rows) and its recorded graphs.
+  void Reset(bool reuse_scratch = false);
   void SetCancellationCheck(std::function<bool()> check);
   [[nodiscard]] bool CheckCancellation(std::string* error) const;
   [[nodiscard]] bool Cancelled() const noexcept { return cancelled_; }
@@ -181,6 +176,7 @@ private:
   friend struct ExecutorTestAccess;  // eager/replay checks in GPU tests
   friend struct PrefillCheckpoint;
   friend class gufo::models::qwen4exp::ContinuationAdapter;
+  friend class gufo::models::qwen4exp::Session;
   friend struct ext::qwen::qwen4exp::AttentionArgs;
   friend struct ext::qwen::qwen4exp::LinearAttentionArgs;
   Session() = default;
@@ -191,8 +187,6 @@ private:
     RollbackRows conv_snapshots;   ///< [max_spec-1][kernel-1][channels]
     RollbackRows state_snapshots;  ///< [max_spec-1][v_heads][d][d]
     float* ring{nullptr};          ///< GdnChainWords' update rows of this layer
-    /// Prefill's pending rows (GdnChunked): [kGdnPendingRows][row floats].
-    float* rows{nullptr};
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
@@ -237,12 +231,13 @@ private:
   mutable bool cancelled_{false};
   std::uint64_t mutation_epoch_{0};
   const Executor* owner_{nullptr};
+  /// The request adapter plan of this session's target passes (null:
+  /// stock), and the plan it replaced, kept until that plan's work ends.
+  std::unique_ptr<hip::DeviceLoraPlan> lora_, retired_lora_;
+  std::span<float> lora_scratch_;
   qwen::vision::DeviceInput vision_input_;
   std::uint32_t max_context_{0};
   bool mtp_enabled_{false};
-  bool dflash_enabled_{false};
-  /// Created speculative: Executor::SetDraftSource may switch the drafter.
-  bool speculative_{false};
   std::uint32_t index_capacity_{0};  ///< power-of-two raw indexer ring rows
   std::uint32_t position_{0};
   /// Dynamic YaRN: the factor this session's cached keys are rotated with,
@@ -265,11 +260,6 @@ private:
   /// 0. Until then those buffers still hold the verification's last rows;
   /// Executor::MaterializeGdn() applies the rollback for any other reader.
   mutable std::atomic<std::uint32_t> gdn_pending_{0};
-  /// Rows of a prefill pass's last chunk that the recurrent state does not
-  /// hold yet (LinearState::rows, GdnChunked), the same in every layer, or
-  /// 0. A decode or verification pass folds them in first
-  /// (Executor::AdvanceGdnRows); snapshots and checkpoints keep them.
-  std::uint32_t gdn_rows_{0};
   /// The chained recurrent state (GdnChainWords) of decode passes: update
   /// rows from ring slot chain_start_ that the state in memory still lacks,
   /// and the kept rows of the last chained verification's convolution
@@ -287,6 +277,9 @@ private:
   /// once (the GEMM tier's arena must be grown before capture).
   std::unordered_map<std::uint64_t, hipGraphExec_t> graphs_;
   std::unordered_set<std::uint64_t> warmed_;
+  /// DeviceLoraPlan::SteeringGraphIdentity of the steered target graphs in
+  /// graphs_ (key bit 37): their kernel arguments bake its terms.
+  std::uint64_t steer_graph_identity_{0};
   /// The session's declared state (Executor::DeclareSessionState); the
   /// pointers above and the regions below point into it.
   std::unique_ptr<gufo::mem::SessionState> state_;
@@ -385,6 +378,7 @@ public:
     /// Per-layer stages (stages.hpp); null runs the GGUF defaults. Must
     /// outlive the executor.
     ext::qwen::qwen4exp::Stages* stages{nullptr};
+    std::uint32_t stage_hooks{ext::qwen::qwen4exp::kNoStageHooks};
     /// A DFlash2 drafter is attached (dflash2.hpp): speculative sessions
     /// verify its proposals, and every pass captures its target features
     /// (DflashFeatures) at these layers (Dflash2::TargetLayers; incoai's
@@ -398,6 +392,24 @@ public:
     /// Wide prefill passes keep the residual as BF16 between their combines
     /// (ModelTraits::bf16_prefill_residual).
     bool bf16_prefill_residual{false};
+    /// Reserve a rank vector per verification row in adapter-capable slots.
+    bool text_lora{false};
+    /// TP=2: exchanges `bytes` of this rank's partial sum at `data` with the
+    /// peer and adds the peer's partial in place, queued on `stream` without
+    /// waiting (see gufo::distributed::MakeTpAllReduce). Required, with
+    /// `reduce_status`, for a split model.
+    std::function<bool(float*, std::size_t, hipStream_t, std::string*)>
+        all_reduce;
+    /// The two halves of `all_reduce`, for sums that overlap other rows'
+    /// computation (ForwardPair; see distributed::TpAllReduce). Required for
+    /// a split model.
+    std::function<bool(float*, std::size_t, hipStream_t, std::string*)>
+        start_reduce;
+    std::function<bool(float*, std::size_t, hipStream_t, std::string*)>
+        finish_reduce;
+    /// After the stream has drained: false with the first failure of a
+    /// queued exchange.
+    std::function<bool(std::string*)> reduce_status;
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -429,22 +441,6 @@ public:
   /// Whether speculative sessions are possible (MTP or DFlash2).
   [[nodiscard]] bool speculative() const noexcept {
     return has_mtp() || dflash2();
-  }
-  /// Both drafters are loaded: each speculative session drafts with one,
-  /// MTP unless SetDraftSource chose DFlash2.
-  [[nodiscard]] bool dual_drafters() const noexcept {
-    return has_mtp() && dflash2();
-  }
-  /// Switches a speculative session of a dual-drafter executor to `dflash`
-  /// (DFlash2) or MTP. Call only on an empty session (position 0): the
-  /// other drafter's state does not follow the context. Its decode graphs
-  /// are keyed on the choice.
-  bool SetDraftSource(Session& session, bool dflash,
-                      std::string* error_msg) const;
-  /// Whether a pass of `session` captures DFlash2 features: with DFlash2
-  /// alone every pass does; beside MTP only its DFlash2 sessions' passes.
-  [[nodiscard]] bool CapturesDflash(const Session& session) const noexcept {
-    return dflash2() && (!has_mtp() || session.dflash_enabled_);
   }
   /// The last prompt pass's (`prompt`; empty after ClearDflashFeatures
   /// until one captures them) or other pass's features. Other passes replay
@@ -568,6 +564,32 @@ public:
     hook_ = std::move(between);
   }
 
+  /// Request adapter sites: each trunk layer's `slot` projections take site
+  /// LoraSite(layer, slot) of a session's plan.
+  enum LoraSlot : std::uint32_t {
+    kLoraMixerOut,
+    kLoraSharedDown,
+    kLoraRoutedDown,
+    kLoraAttnQ,
+    kLoraAttnK,
+    kLoraAttnV,
+    kLoraSsmQkv,  ///< includes the gate on a fused GGUF
+    kLoraSsmGate,
+    kLoraSharedGate,
+    kLoraSharedUp,
+    kLoraSlots
+  };
+  [[nodiscard]] static constexpr std::uint32_t LoraSite(
+      std::uint32_t layer, LoraSlot slot) noexcept {
+    return layer * kLoraSlots + slot;
+  }
+  /// Steering sites: each trunk layer's single-stream F32 writes before
+  /// they join the hyper-connection streams, its mixer then its MoE output.
+  [[nodiscard]] static constexpr std::uint32_t SteerSite(std::uint32_t layer,
+                                                         bool moe) noexcept {
+    return 2 * layer + (moe ? 1 : 0);
+  }
+
   struct BatchItem {
     Session* session;
     std::span<const std::int32_t> tokens;
@@ -597,6 +619,7 @@ public:
   /// Rows a single session may verify at once when every proposal after the
   /// anchor is copied from its history (ForwardWide), or 0 without MTP.
   static constexpr std::uint32_t kWideRows = 64;
+  static_assert(kWideRows <= hip::kLoraScratchFloats / hip::kLowRankMaxRank);
   /// Every decode route, wide copy verification and batched MTP chains
   /// included, stays below this row of the shared scratch; a layer hook
   /// parks these rows of the prefill pass it interrupts.
@@ -653,10 +676,6 @@ public:
   /// synchronizes before it returns.
   [[nodiscard]] bool MaterializeGdnBeside(const Session& session,
                                           std::string* error_msg) const;
-  /// Folds a prefill's pending rows (Session::gdn_rows_) into the recurrent
-  /// state of every layer, before the token recurrence reads it.
-  [[nodiscard]] bool AdvanceGdnRows(Session& session,
-                                    std::string* error_msg) const;
 
   /// Runs the draft block over `tokens` (at most max_batch) at the session's
   /// MTP position. The hidden input of token i is the trunk residual of row
@@ -793,11 +812,20 @@ public:
   [[nodiscard]] std::uint32_t narrow_batch() const noexcept {
     return narrow_batch_;
   }
-  /// Rows one pass may take now: max_batch while the wide scratch is
-  /// mapped, otherwise narrow_batch.
+  /// Rows one pass may take now: the mapped wide set's, otherwise
+  /// narrow_batch. A TP=2 rank's prompt pass always takes two narrow batches
+  /// (ForwardPair).
+  /// Whether a TP=2 prompt pass of `tokens` rows from `position` can run as
+  /// two batches (ForwardPair). A TP rank runs no wider pass otherwise.
+  [[nodiscard]] bool PairsPass(std::uint32_t position,
+                               std::uint32_t tokens) const noexcept {
+    return PairLead(position, tokens) != 0;
+  }
   [[nodiscard]] std::uint32_t pass_rows() const noexcept {
+    if (pair_.scratch.res != nullptr)
+      return options_.max_batch;
     return scratch_arena_ && scratch_arena_->transient_mapped()
-               ? options_.max_batch
+               ? wide_set_rows_[scratch_arena_->mapped_set()]
                : narrow_batch_;
   }
   /// Bytes the wide scratch maps beyond the narrow rows; zero when wide
@@ -808,8 +836,11 @@ public:
   /// Maps the wide pass scratch when the host can spare it: free 2 MiB
   /// blocks above the host floor and room in the device heap after the
   /// state promised to sessions. It never evicts the RAM cache or waits.
-  /// True when wide passes may run.
-  [[nodiscard]] bool AcquireWidePasses() const;
+  /// True when wide passes may run. It maps the narrowest set of at least
+  /// min(rows, max_batch) rows, which pass_rows() then reports; a mapped
+  /// set that is narrower is exchanged for it. A TP=2 rank's paired passes
+  /// keep their scratch, so they may always run.
+  [[nodiscard]] bool AcquireWidePasses(std::size_t rows) const;
   /// Returns the wide scratch to the driver. Waits for in-flight GPU work;
   /// call it between passes. A no-op while a wide pass runs.
   void ReleaseWidePasses() const;
@@ -823,16 +854,15 @@ public:
     return options_.max_verify;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
-  /// Queues the PLE rows of `tokens[first..)` that a forward of `tokens`
-  /// after the session's n-gram history will gather, so the readers load
-  /// them while the step's drafts are still being proposed.
-  void PrefetchNgram(const Session& session,
-                     std::span<const std::int32_t> tokens,
-                     std::size_t first) const;
   /// The heads of every trunk layer (see DeviceModel).
   [[nodiscard]] const MixerHeads& trunk_heads() const noexcept {
     return model_->trunk_heads();
   }
+
+  /// Reads the first layer's leading weights on a stream of their own after
+  /// the queued work, while the host waits for it and launches the next
+  /// target pass. Nothing waits for these reads.
+  void PrefetchStep() const;
 
 private:
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
@@ -846,7 +876,6 @@ private:
     struct Layer {
       gufo::mem::StateBufferId conv{0};
       gufo::mem::StateBufferId state{0};
-      gufo::mem::StateBufferId rows{0};
       gufo::mem::StateBufferId k{0};
       gufo::mem::StateBufferId v{0};
       gufo::mem::StateBufferId index_k{0};
@@ -856,7 +885,7 @@ private:
         : state(margin_tokens) {}
     gufo::mem::StateDeclaration state;
     std::vector<Layer> layers;
-    std::optional<gufo::mem::StateBufferId> ple_history;
+    std::optional<gufo::mem::StateBufferId> ple_history, lora_scratch;
     gufo::mem::StateBufferId control{0};
     /// MTP sessions only: `mtp` holds k, v, index_k and block_k.
     std::optional<Layer> mtp;
@@ -902,17 +931,28 @@ private:
   /// any batch width.
   bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                std::string* error_msg) const;
-  /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
+  /// The shared expert's out = (up . x + du) * silu(gate . x + dg), with
+  /// the pass plan's updates; s_.shexp_gate is scratch (the updated up rows).
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in
   /// s_.x_half or the tiled Q8 layout in s_.x_q8t, registered in the input
   /// cache); `out` then holds the gate projection, not the result.
-  bool GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
-                  const float* x, float* out, std::uint32_t n_tokens,
-                  const DeviceTensor* down, std::string* error_msg) const;
+  /// `defer_swiglu` (decode rows of F16 projections) leaves the gate
+  /// projection in `out` and the up projection in s_.shexp_gate for a down
+  /// projection that forms SwiGLU itself (SmallGemmC12Swiglu).
+  bool GatedDense(const DeviceLayer& l, const float* x, float* out,
+                  std::uint32_t n_tokens, const DeviceTensor* down,
+                  std::string* error_msg, bool defer_swiglu = false) const;
   /// Reuse or populate the F16 activation staging buffer.
   void PrepareHalfInput(const float* x, std::uint32_t rows,
                         std::uint32_t cols) const;
+  /// Halves s_.x_half holds beyond max_half_cols per row (HalfRowsGemm).
+  static constexpr std::size_t kHalfRowPad = 32;
+  /// DenseF16Gemm of `rows` F32 rows of x through s_.x_half: padded rows
+  /// where the GEMM reads them faster (DenseF16PaddedStride) and the staging
+  /// buffer holds them, else PrepareHalfInput's rows.
+  bool HalfRowsGemm(const DeviceTensor& w, const float* x, float* out,
+                    std::uint32_t rows) const;
   /// Whether a wide dense Q8_0 projection takes the F16 WMMA GEMM.
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
@@ -1027,6 +1067,11 @@ private:
                      const float* x, float* out, std::uint32_t n_tokens,
                      std::string* error_msg) const;
   /// The shared expert's rows into s_.shexp_out, on stream_.
+  /// Whether layer l's shared expert may run on the side stream beside the
+  /// routed experts at n_tokens rows: Q8_0 projections, or decode rows of
+  /// 12.25-bit copies (every launch then takes stream_).
+  [[nodiscard]] bool SharedExpertOverlaps(const DeviceLayer& l,
+                                          std::uint32_t n_tokens) const;
   bool SharedExpertRows(const DeviceLayer& l, const float* x,
                         std::uint32_t n_tokens, std::string* error_msg) const;
   /// The MoE epilogue into `out` (MoeExperts' tail): F16 down rows leave it
@@ -1061,12 +1106,14 @@ private:
   /// With `sketch` (a greedy draft: only its argmax and confidence are
   /// read), the prefix rows near the argmax are exact and the rest come
   /// from DeviceModel::draft_sketch().
+  /// The Q4_K draft prefix's logits of `rows` (1-8) greedy draft rows, rows
+  /// draft_output().rows apart, through its two-bit sketch (DraftLogits'
+  /// route for each row); *sketched stays false, with nothing launched, for
+  /// a head without one.
+  bool DraftSketchLogits(const float* x, std::uint32_t rows, float* logits,
+                         bool* sketched, std::string* error_msg) const;
   bool DraftLogits(const Session& session, const float* x, float* logits,
                    bool sketch, std::string* error_msg) const;
-  /// The prefix head's sketch logits (DraftLogits with `sketch`) of 1-8
-  /// rows of x in one launch, row r at logits + r * stride.
-  bool DraftSketchRows(const float* x, std::uint32_t rows, float* logits,
-                       std::size_t stride, std::string* error_msg) const;
   /// Selects the greedy token or compact candidates from MTP draft logits.
   /// With `draft`, the logits come from that session's small head and the
   /// returned IDs are remapped to token IDs.
@@ -1084,22 +1131,50 @@ private:
                    std::string* error_msg,
                    std::span<PrefillCheckpoint* const> checkpoints = {},
                    bool embeddings_ready = false) const;
+  /// Trunk layer `il`'s mixer input: the residual mixed into s_.mixed.
+  bool MixerInput(const DeviceLayer& l, std::uint32_t il, std::uint32_t rows,
+                  bool normed, std::string* error_msg) const;
+  /// The layer from its mixer's output to its MoE output, both in
+  /// s_.block_out. `defer_epilogue` lets a decode pass leave the MoE epilogue
+  /// to the combine that follows.
+  bool FfnOutput(const DeviceLayer& l, std::uint32_t rows, bool defer_epilogue,
+                 std::string* error_msg) const;
+  /// The grouped norm layer `il + 1`'s mixer starts with, which layer `il`'s
+  /// last combine computes; null for the last layer and before a PLE layer.
+  [[nodiscard]] const float* NextNorm(std::uint32_t il) const;
+  struct PairLane;
+  /// Rows of the first batch of a TP=2 prompt pass of `tokens` rows from
+  /// `position`, or zero when the pass runs as one batch: the batches are
+  /// about equal, and the second starts where a following pass would.
+  [[nodiscard]] std::uint32_t PairLead(std::uint32_t position,
+                                       std::uint32_t tokens) const noexcept;
+  /// A prompt pass as two batches of `lead` and the remaining rows whose
+  /// layers alternate, so each batch's partial sums cross the link while the
+  /// other batch computes. Equals two passes of those rows, bit for bit.
+  /// Forward has validated the pass, staged its tokens and the first batch's
+  /// control, and started the n-gram read for all its rows.
+  bool ForwardPair(Session& session, std::span<const std::int32_t> tokens,
+                   std::uint32_t lead, std::uint32_t n_logits, float* logits,
+                   std::string* error_msg) const;
+  /// Runs the lane's parts up to the next sum it starts, or to the end.
+  bool AdvanceLane(Session& session, PairLane& lane,
+                   std::string* error_msg) const;
+  /// Finishes the lane's sum in flight and the layer it ends.
+  bool FinishLaneSum(PairLane& lane, std::string* error_msg) const;
+  void EnterLane(const PairLane& lane) const;
+  void LeaveLane(PairLane& lane) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
                bool draft_subset) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
-  /// can wait for disk reads while the GPU computes it. `relaxed` waits
-  /// for a long eager pass without spinning (WaitAsleep).
+  /// can wait for disk reads while the GPU computes it.
+  /// `warm` false keeps an eager pass from counting as `key`'s warm-up (an
+  /// adapted target, whose shape a later stock pass may capture).
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
-           bool synchronize = true, bool relaxed = false) const;
-  /// Waits for `event` without spinning: the thread sleeps until a host
-  /// function queued behind the event runs on HIP's interrupt-driven
-  /// callback thread.
-  bool WaitAsleep(hipEvent_t event, const char* what,
-                  std::string* error_msg) const;
+           bool synchronize = true, bool warm = true) const;
   /// The host-side dispatch state a pass advances. A pass that is executed
   /// and then recorded again must restore it first (Run).
   [[nodiscard]] auto DispatchState() const {
@@ -1128,6 +1203,18 @@ private:
   // Stages (stages.hpp). GGUF projections never reach them; tensors with a
   // format_state go through Linear / LinearGroup.
   ext::qwen::qwen4exp::Stages* stages_{nullptr};
+  /// Sums a split block's `rows` partial rows at `data` with the peer's;
+  /// nothing on one rank. Inside ForwardPair it only starts the sum,
+  /// which the pass finishes after the other lane's part.
+  [[nodiscard]] bool AllReduce(float* data, std::uint32_t rows,
+                               std::string* error_msg) const;
+  /// hipStreamSynchronize, then the failure of any exchange it waited for.
+  [[nodiscard]] bool Drained(const char* what, std::string* error_msg) const;
+  /// Rank 0 alone adds a shared expert both ranks hold whole: the other
+  /// clears its output rows.
+  [[nodiscard]] bool ClearPeerSharedExpert(const DeviceLayer& l, float* out,
+                                           std::uint32_t rows,
+                                           std::string* error_msg) const;
   bool allow_decode_graphs_{true};
   bool allow_decode_overlap_{true};
   bool reduce_output_hook_{false};
@@ -1152,6 +1239,94 @@ private:
     return {gdn_keep_, gdn_table_ + il, gdn_table_ + config().num_layers + il,
             gdn_chain_, gdn_chain_ != nullptr ? s.ring : nullptr};
   }
+  /// The adapter plan of the target pass in progress (Forward,
+  /// ForwardBatch), or null for a stock target. It can stay set through a
+  /// scalar pass's MTP catch-up and draft passes inside a layer yield;
+  /// LoraAt never applies it to the draft block (Layer::kMtp).
+  mutable const hip::DeviceLoraPlan* pass_lora_{nullptr};
+  static hip::LowRankRegime LoraRegime(std::uint32_t rows);
+  static constexpr std::uint32_t kSharedLoraMask =
+      (1U << kLoraSharedGate) | (1U << kLoraSharedUp) | (1U << kLoraSharedDown);
+  static constexpr std::uint32_t kMoeLoraMask =
+      kSharedLoraMask | (1U << kLoraRoutedDown);
+  /// Sites covered by the current MoeFfn call through DefaultStages.
+  mutable std::uint32_t moe_lora_mask_{0};
+  /// Rows of the current MoeFfn call, which every covered update must span.
+  mutable std::uint32_t moe_lora_rows_{0};
+  /// Adapted updates that read F16 projection rows (AddFp16), counted on
+  /// the host so GPU tests can report the route; passes run one at a time.
+  mutable std::uint32_t lora_half_adds_{0};
+  /// Sets pass_lora_ for one target pass and restores the plan of a pass it
+  /// runs inside (a decode in a layer hook).
+  /// With `fuse`, a plan with one steering term per site has its steering
+  /// fused into the combines (FusesSteering).
+  struct PassLora {
+    PassLora(const Executor& executor, const hip::DeviceLoraPlan* plan,
+             bool fuse = false)
+        : executor(executor),
+          saved(executor.pass_lora_),
+          saved_fuse(executor.fuse_steer_),
+          saved_steer(executor.steer_) {
+      executor.pass_lora_ = plan;
+      executor.fuse_steer_ = fuse && executor.FusesSteering(plan);
+      executor.steer_ = {};
+    }
+    ~PassLora() {
+      executor.pass_lora_ = saved;
+      executor.fuse_steer_ = saved_fuse;
+      executor.steer_ = saved_steer;
+    }
+    PassLora(const PassLora&) = delete;
+    PassLora& operator=(const PassLora&) = delete;
+    const Executor& executor;
+    const hip::DeviceLoraPlan* saved;
+    bool saved_fuse;
+    hip::SteeringTerm saved_steer;
+  };
+  /// Whether a pass under `plan` folds its steering into the combines that
+  /// read each write, so the deferred epilogues and fused combines stay on:
+  /// a steering plan with one term per site, on one device without an
+  /// output hook. Its LoRA updates, if any, keep their eager kernels, and a
+  /// LoRA term then leaves the steered route unchanged (a zero B is exact).
+  [[nodiscard]] bool FusesSteering(
+      const hip::DeviceLoraPlan* plan) const noexcept {
+    return plan != nullptr && plan->Steering() && plan->OneSteerPerSite() &&
+           !reduce_output_hook_ && model_->tp_world_size() == 1;
+  }
+  /// The pass fuses its plan's steering (FusesSteering); steer_ is then the
+  /// term of the write in s_.block_out the next combine reads.
+  mutable bool fuse_steer_{false};
+  mutable hip::SteeringTerm steer_{};
+  /// The site of trunk layer `l`'s `slot` projection when the pass's plan
+  /// updates it (never the draft block's).
+  [[nodiscard]] std::optional<std::uint32_t> LoraAt(
+      const DeviceLayer& l, LoraSlot slot) const noexcept;
+  /// Whether trunk outputs must be materialized in `out` before their
+  /// combine: an output hook or a steering plan (no deferred epilogues).
+  [[nodiscard]] bool KeepsOutputs() const noexcept {
+    // A split block's output is summed with the peer's before the next
+    // combine reads it, so it must be written out.
+    return reduce_output_hook_ || model_->tp_world_size() > 1 ||
+           (pass_lora_ != nullptr && pass_lora_->Steering() && !fuse_steer_);
+  }
+  /// Applies the pass plan's steering to trunk layer `l`'s F32 write `out`
+  /// ([rows][hidden]); a no-op for a stock pass and the draft block. A
+  /// fused pass instead records the write's term in steer_ for the combine
+  /// that reads it.
+  void SteerOutput(const DeviceLayer& l, float* out, std::uint32_t rows,
+                   bool moe) const;
+  bool HasMixerInputLora(const DeviceLayer& l) const noexcept;
+  /// Whether the pass plan updates the shared expert's gate or up.
+  bool HasSharedInputLora(const DeviceLayer& l) const noexcept;
+  void AddMixerInputs(const DeviceLayer& l, const float* x, std::uint32_t rows,
+                      hip::LowRankRegime regime) const;
+  /// Queues the pass plan's nonfinite-row flags of `rows` logit rows into
+  /// tokens_host_ (zero: finite), read once the pass synchronizes.
+  bool ReadLoraStatus(const float* logits, std::uint32_t rows,
+                      std::string* error_msg) const;
+  /// Rows of the last adapted ForwardBatch with nonfinite logits; empty
+  /// after a stock one. SelectBatchLogits fails their lanes alone.
+  mutable std::vector<bool> lora_failed_rows_;
   [[nodiscard]] bool UploadRollbackTable(Session& session,
                                          std::string* error_msg) const;
   /// Allocates every linear layer's Session::LinearState::ring.
@@ -1207,6 +1382,10 @@ private:
   /// while short latency-bound kernels leave DRAM idle.
   hipStream_t prefetch_stream_{nullptr};
   hipEvent_t prefetch_fork_{nullptr};
+  /// The next decode step's first weights, read while the host samples.
+  hipStream_t step_stream_{nullptr};
+  hipEvent_t step_fork_{nullptr};
+  mutable bool step_prefetch_{false};
   hipEvent_t prefetch_done_{nullptr};
   mutable bool prefetch_pending_{false};
   /// MaterializeGdnBeside's stream: work for parked sessions from other
@@ -1232,10 +1411,6 @@ private:
   /// False on replay, which executes no host dispatch or membership queries.
   mutable bool capturing_{false};
   hipEvent_t counts_ready_{nullptr};
-  hipEvent_t pass_done_{nullptr};  ///< end of a relaxed Run
-  /// Runs WaitAsleep's host functions beside the work stream.
-  hipStream_t notify_stream_{nullptr};
-  mutable HostWake wake_;
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<BlasLt> blaslt_;
 
@@ -1341,20 +1516,46 @@ private:
       Scratch& scratch, std::size_t rows,
       const std::function<void*(std::size_t)>& allocate) const;
   /// The scratch every pass of at most narrow_batch_ rows runs on, and the
-  /// set of wider passes: the same buffers except the row buffers, which
-  /// live in scratch_arena_ and are mapped only while AcquireWidePasses()
-  /// holds them. Null arena without demand mapping (max_batch is then
-  /// narrow_batch_).
+  /// sets of wider passes: the same buffers except the row buffers, which
+  /// live in scratch_arena_ (set i in arena set i, carved for wide_set_rows_[i]
+  /// rows) and are mapped only while AcquireWidePasses() holds them. Null
+  /// arena without demand mapping (max_batch is then narrow_batch_).
   Scratch narrow_s_{};
-  Scratch wide_s_{};
+  std::vector<Scratch> wide_sets_;
+  std::vector<std::uint32_t> wide_set_rows_;
+  /// One of the two batches of a TP=2 prompt pass (ForwardPair): what its
+  /// layers carry from one part to the next. Everything else a part writes
+  /// dies within it, so the lanes share it.
+  struct PairLane {
+    Scratch scratch;
+    std::uint32_t rows{0};
+    std::uint32_t start_pos{0};
+    std::uint32_t blocks{0};    ///< indexer blocks pooled before the batch
+    std::uint32_t complete{0};  ///< and after it
+    std::uint32_t pool_grid{0};
+    bool sparse{false};
+    const Session::Control* control{nullptr};  ///< device
+    std::uint32_t part{0};                     ///< the next part: two per layer
+    bool pending{false};  ///< the last part's sum is in flight
+    bool normed{false};
+    bool res16_ok{false};
+    bool res16_live{false};
+    std::uint32_t inject_parts{1};
+  };
+  /// What the second batch of a TP=2 prompt pass keeps beside the first's
+  /// (PairLane): its tokens, residual, inject partials and block output, at
+  /// the narrow width, and its control block. Null on one host.
+  struct PairStorage {
+    Scratch scratch{};
+    Session::Control* control{nullptr};
+  };
+  PairStorage pair_{};
+  /// Set while ForwardPair runs a lane's parts (see AllReduce).
+  mutable bool pair_sums_{false};
   std::unique_ptr<gufo::mem::ScratchArena> scratch_arena_;
   std::uint32_t narrow_batch_{1};
-  /// Rows of the set s_ belongs to: max_batch during a wide pass.
+  /// Rows of the set s_ belongs to: the mapped wide set's during a wide pass.
   mutable std::uint32_t scratch_rows_{1};
-  /// The running prefill pass takes the chunked recurrence, after this
-  /// many pending rows (Session::gdn_rows_).
-  mutable bool gdn_chunked_pass_{false};
-  mutable std::uint32_t gdn_pass_pending_{0};
   /// Set while a pass wider than narrow_batch_ is in flight.
   mutable bool wide_pass_running_{false};
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
@@ -1366,9 +1567,8 @@ private:
   void UseScratch(const Scratch& scratch) const;
   bool DenseBatch(const DeviceTensor& w, const float* x, float* out,
                   std::uint32_t rows, std::string* error_msg) const;
-  bool GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
-                       const float* x, float* out, std::uint32_t rows,
-                       std::string* error) const;
+  bool GatedDenseBatch(const DeviceLayer& l, const float* x, float* out,
+                       std::uint32_t rows, std::string* error) const;
   bool QuantizeBatch(const float* x, std::uint32_t rows, std::uint32_t cols,
                      std::string* error) const;
   bool AllocateBatch(std::string* error_msg) const;
@@ -1387,7 +1587,7 @@ private:
   void BatchAttention(const DeviceLayer& l, std::uint32_t il,
                       const Scratch& base, std::uint32_t rows,
                       std::uint32_t sessions, std::uint32_t pool_grid,
-                      std::uint32_t max_context) const;
+                      std::uint32_t max_context, bool sparse) const;
   /// Shared transient storage, grown only for penalty-aware verification.
   mutable sampling::TokenPenalty* verification_penalties_{nullptr};
   mutable std::size_t verification_penalty_capacity_{0};
@@ -1557,6 +1757,13 @@ private:
   /// Set around a decode pass's Moe whose combine joins the next fused
   /// mixer (see ForwardBody): its F32 epilogue may then run in that launch.
   mutable bool moe_defer_ok_{false};
+  /// Set during a multi-session decode batch: its mixers of up to
+  /// kFusedMixerRows rows take the fused launch (FusedMixer).
+  mutable bool batch_mixer_rows_{false};
+  // MoeBatch already wrote this chunk's gated expert rows (s_.gate_e) and,
+  // with down_ready_, their down projections (s_.down_e).
+  mutable bool gated_ready_{false};
+  mutable bool down_ready_{false};
   /// Set by MoeEpilogueRows when it left the F32 epilogue to Combine.
   mutable bool moe_vec_pending_{false};
   /// Set before an attention-side combine whose FFN combine fuses the MoE
@@ -1609,6 +1816,8 @@ private:
     /// block_out is the MoE epilogue's, still to be computed from its slot
     /// rows (see MoeEpilogueRows).
     bool moe{false};
+    /// The steering term of block_out's write (steer_).
+    hip::SteeringTerm steer{};
   };
   mutable PendingCombine pending_combine_;
   mutable std::vector<std::uint32_t> hook_layers_;
@@ -1620,10 +1829,11 @@ private:
   /// The next chunk's n-gram prefetch waits for this pass's first yield.
   mutable bool prefetch_deferred_{false};
   bool RunLayerHook(Session& session, std::string* error_msg) const;
-  void* hc_fused_state_{nullptr};      ///< HcMixQ8Fused's counters (zeroed)
-  void* gdn_fused_state_{nullptr};     ///< GatedDeltaNet's fused-pass counters
-  void* router_fused_state_{nullptr};  ///< RouterFused's counters
-  void* router_batch_state_{nullptr};  ///< RouterBatch's counters
+  void* hc_fused_state_{nullptr};   ///< HcMixQ8Fused's counters (zeroed)
+  void* gdn_fused_state_{nullptr};  ///< GatedDeltaNet's fused-pass counters
+  void* gdn_batch_fused_state_{nullptr};  ///< the same, per batched request
+  void* router_fused_state_{nullptr};     ///< RouterFused's counters
+  void* router_batch_state_{nullptr};     ///< RouterBatch's counters
   /// RouterBatch's routings for MoeBatch: gate/up expert groups and the down
   /// projection's slot order and runs (kRouteRows rows at most).
   std::int32_t* route_groups_{nullptr};

@@ -666,7 +666,8 @@ std::string_view BeforePartialDelimiter(std::string_view value,
 
 }  // namespace
 
-QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial) {
+QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial,
+                                  bool verbatim_values) {
   QwenToolCallScan result;
   if (!text.starts_with(QwenToolSyntax::kCallOpen))
     return result;
@@ -706,8 +707,8 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial) {
       body.remove_prefix(parameter_name_end + 1);
       // The first closer that may still end the value once more arrives.
       auto hold = std::string_view::npos;
-      const bool framed_value =
-          body.starts_with('\n') || body.starts_with("\r\n");
+      const bool framed_value = !verbatim_values && (body.starts_with('\n') ||
+                                                     body.starts_with("\r\n"));
       std::size_t close;
       canonical_parameters &= framed_value;
       if (framed_value) {
@@ -813,6 +814,22 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial) {
             (!partial || barrier != std::string_view::npos))
           framed = fallback;
         close = framed == std::string_view::npos ? framed : framed + 1;
+        // A compact header also admits a compact closer right after the
+        // value, "<parameter=k>\nVALUE</parameter></function>", as vLLM's and
+        // SGLang's Qwen parsers read it. The first one ends the value, which
+        // never runs into a later call (#2020).
+        if (!canonical_parameters) {
+          auto compact = body.find(QwenToolSyntax::kParameterClose);
+          while (compact < close) {
+            const auto tail = TrimAscii(
+                body.substr(compact + QwenToolSyntax::kParameterClose.size()));
+            if (tail.starts_with(QwenToolSyntax::kFunctionClose) ||
+                tail.starts_with(QwenToolSyntax::kParameterOpen))
+              break;
+            compact = body.find(QwenToolSyntax::kParameterClose, compact + 1);
+          }
+          close = std::min(close, compact);
+        }
         // Never recover a nested example from inside an unfinished value.
         result.progress =
             close == std::string_view::npos
@@ -858,7 +875,9 @@ QwenToolCallScan ScanQwenToolCall(std::string_view text, bool partial) {
           break;
         }
       }
-      const auto value = StripFramingNewlines(body.substr(0, close));
+      const auto value = verbatim_values
+                             ? body.substr(0, close)
+                             : StripFramingNewlines(body.substr(0, close));
       call.parameters.push_back(
           QwenToolCallParameter{.name = spelled,
                                 .value = std::string(value),

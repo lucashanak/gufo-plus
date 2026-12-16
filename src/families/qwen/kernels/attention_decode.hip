@@ -654,10 +654,9 @@ __launch_bounds__(ShareKv ? 6 * Lanes : 32) __global__
              (head_dim + 2);
   pos += blockIdx.y;
 
-  constexpr std::uint32_t heads_per_block = ShareKv ? 6 : 1;
-  const std::uint32_t head = blockIdx.x * heads_per_block + threadIdx.x / Lanes;
+  const std::uint32_t head = blockIdx.x;
   const std::uint32_t split = blockIdx.z;
-  const std::uint32_t lane = threadIdx.x % Lanes;
+  const std::uint32_t lane = threadIdx.x;
   if (head >= num_heads || split >= split_count) {
     return;
   }
@@ -677,11 +676,10 @@ __launch_bounds__(ShareKv ? 6 * Lanes : 32) __global__
 
   Head state;
   state.LoadQuery(query, lane);
-  const auto accumulate = [&](const __half* key, const __half* value) {
-    // Shuffle tree over this head's lanes. With two 16-lane heads per wave,
-    // Partial already summed the original offset-16 pair, so the tree
-    // continues from that stage down.
-    float score = state.Partial(key, lane);
+  for (std::size_t position = partition_begin; position < partition_end;
+       ++position) {
+    const std::size_t offset = cache_head_offset + position * kv_width;
+    float score = state.Partial(k_cache + offset, lane);
 #pragma unroll
     for (int offset = Lanes / 2; offset > 0; offset /= 2) {
       score += __shfl_down(score, offset, Lanes);
@@ -738,6 +736,7 @@ __launch_bounds__(ShareKv ? 6 * Lanes : 32) __global__
       const std::size_t offset = cache_head_offset + position * kv_width;
       accumulate(k_cache + offset, v_cache + offset);
     }
+    state.Accumulate(__shfl(score, 0, 32) * scale, v_cache + offset, lane);
   }
   state.Store(scratch, num_heads, head, split, lane);
 }
@@ -849,33 +848,22 @@ static void LaunchSplitKAttentionHalfPartials(
     }
     return;
   }
-  // Share each KV tile across its six query heads in both scalar decoding
-  // and verification. Rows retain independent causal endpoints and scratch.
-  if (num_heads == 6 * num_kv_heads &&
-      static_cast<std::size_t>(start_pos) + 1 >=
-          detail::kSharedKvDecodeAttentionMinContext) {
-    if (rows > 1 && num_kv_heads % 2 == 0) {
-      // Three wave64 per pair of KV heads; same arithmetic and scratch.
-      detail::LaunchVerifySplitKAttentionHalfPartialsWave64(
-          q, k_cache, v_cache, scratch, layer_idx, start_pos, rows, max_context,
-          num_heads, num_kv_heads, splits, stream);
-    } else if (rows > 1) {
-      QwenDecodeSplitKAttentionHalfPartialsKernel<true, 16>
-          <<<dim3(num_kv_heads, rows, splits), 96, 0, stream>>>(
-              q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-              num_heads, num_kv_heads, splits);
-    } else {
-      QwenDecodeSplitKAttentionHalfPartialsKernel<true>
-          <<<dim3(num_kv_heads, rows, splits), 192, 0, stream>>>(
-              q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-              num_heads, num_kv_heads, splits);
-    }
-  } else {
-    QwenDecodeSplitKAttentionHalfPartialsKernel<>
-        <<<dim3(num_heads, rows, splits), 32, 0, stream>>>(
-            q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
-            num_heads, num_kv_heads, splits);
-  }
+  // FP16 rows: six or eight query heads per KV head take upstream's
+  // matrix-core route first; this scalar kernel, one head per wave, serves
+  // other shapes and any step that route declines.
+  QwenDecodeSplitKAttentionHalfPartialsKernel<>
+      <<<dim3(num_heads, rows, splits), 32, 0, stream>>>(
+          q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
+          num_heads, num_kv_heads, splits);
+}
+
+void LaunchSplitKAttentionReduce(const float* gate, const float* scratch,
+                                 float* out_context, std::uint32_t num_heads,
+                                 std::uint32_t rows, std::uint32_t splits,
+                                 hipStream_t stream) {
+  QwenDecodeSplitKAttentionReduceKernel<<<dim3(num_heads, rows), 32, 0,
+                                          stream>>>(gate, scratch, out_context,
+                                                    num_heads, splits);
 }
 
 void LaunchAttention(const float* q, const float* k, const float* v,
@@ -928,6 +916,18 @@ void LaunchAttention(const float* q, const float* k, const float* v,
   const std::size_t sequence_length = static_cast<std::size_t>(pos) + 1;
   const bool split_k_supported = detail::IsSplitKDecodeAttentionSupported(
       sequence_length, num_heads, num_kv_heads, head_dim);
+  // Six or eight query heads per 256-wide KV head take the matrix-core route
+  // over the FP16 cache; the FP32 reference cache keeps the scalar one.
+  if (split_k_supported && split_k_scratch != nullptr &&
+      (k_cache == nullptr || v_cache == nullptr) &&
+      LaunchQwenWmmaDecodeAttention(
+          q, gate, k_cache_f16, v_cache_f16, out_context, layer_idx, pos, 1,
+          max_context, num_heads, num_kv_heads, head_dim, stream,
+          {split_k_scratch,
+           detail::DecodeAttentionScratchElements(num_heads, head_dim)})) {
+    detail::EmitAttentionDispatch("decode_wmma_fp16", "");
+    return;
+  }
   if (split_k_supported && split_k_scratch != nullptr) {
     const std::uint32_t split_count =
         detail::SelectDecodeAttentionSplitCount(sequence_length);
@@ -1031,6 +1031,14 @@ void LaunchCausalDecodeAttention(
       detail::IsSplitKDecodeAttentionSupported(
           static_cast<std::size_t>(start_pos) + 1, num_heads, num_kv_heads,
           head_dim)) {
+    // Same route as each row decoded alone (LaunchAttention), so a
+    // verification row gets the bits of that position decoded on its own.
+    if ((k_cache == nullptr || v_cache == nullptr) &&
+        LaunchQwenWmmaDecodeAttention(q, gate, k_cache_f16, v_cache_f16,
+                                      out_context, layer_idx, start_pos,
+                                      batch_size, max_context, num_heads,
+                                      num_kv_heads, head_dim, stream, scratch))
+      return;
     const auto splits = detail::SelectDecodeAttentionSplitCount(
         static_cast<std::size_t>(start_pos) + 1);
     // Keep a partition's KV resident while visiting every query row. With the

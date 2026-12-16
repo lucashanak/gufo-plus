@@ -14,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -92,6 +93,58 @@ void Upload(HipBuffer<float>* destination, const std::vector<float>& source) {
   CheckHip(hipMemcpy(destination->get(), source.data(), destination->bytes(),
                      hipMemcpyHostToDevice),
            "upload");
+}
+
+/// Runs a GatedDeltaNetBatch launch (`launch(fused_state)`) unfused, then
+/// fused from the same starting bytes: every listed buffer must end with
+/// the same bytes, and the fused counters must be zero again.
+template<typename Launch>
+void CheckFusedBatch(
+    const Launch& launch,
+    std::initializer_list<std::pair<void*, std::size_t>> buffers) {
+  std::vector<std::vector<std::uint8_t>> before, unfused;
+  for (const auto& [p, n] : buffers) {
+    before.emplace_back(n);
+    CheckHip(hipMemcpy(before.back().data(), p, n, hipMemcpyDeviceToHost),
+             "fused check save");
+  }
+  launch(nullptr);
+  CheckHip(hipDeviceSynchronize(), "unfused batch");
+  for (const auto& [p, n] : buffers) {
+    unfused.emplace_back(n);
+    CheckHip(hipMemcpy(unfused.back().data(), p, n, hipMemcpyDeviceToHost),
+             "unfused batch result");
+  }
+  std::size_t i = 0;
+  for (const auto& [p, n] : buffers)
+    CheckHip(hipMemcpy(p, before[i++].data(), n, hipMemcpyHostToDevice),
+             "fused check restore");
+  const std::size_t state_bytes = 8 * q::GdnFusedStateBytes();
+  void* state = nullptr;
+  CheckHip(hipMalloc(&state, state_bytes), "fused batch state");
+  CheckHip(hipMemset(state, 0, state_bytes), "fused batch state");
+  launch(state);
+  CheckHip(hipDeviceSynchronize(), "fused batch");
+  i = 0;
+  for (const auto& [p, n] : buffers) {
+    std::vector<std::uint8_t> fused(n);
+    CheckHip(hipMemcpy(fused.data(), p, n, hipMemcpyDeviceToHost),
+             "fused batch result");
+    if (fused != unfused[i++])
+      throw std::runtime_error("fused GDN batch changed a buffer");
+  }
+  for (std::size_t r = 0; r < 8; ++r) {
+    std::array<unsigned, 5> counters{};
+    CheckHip(hipMemcpy(counters.data(),
+                       static_cast<std::uint8_t*>(state) +
+                           r * q::GdnFusedStateBytes(),
+                       sizeof(counters), hipMemcpyDeviceToHost),
+             "fused batch counters");
+    for (const unsigned c : counters)
+      if (c != 0)
+        throw std::runtime_error("fused GDN batch left a counter set");
+  }
+  CheckHip(hipFree(state), "fused batch state");
 }
 
 std::vector<float> Download(HipBuffer<float>* source, std::size_t count) {
@@ -454,12 +507,21 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           CheckHip(hipMemset(out_q8.get(), 0x5A, q8_bytes), "clear Q8 rows");
           // The batch's first row one row before the item's own: only the
           // pointer difference reaches the kernel.
-          if (!q::GatedDeltaNetBatch(batch_items.get(), items.size(), kTokens,
-                                     2U, kChannels, kZ, d_conv_w.get(),
-                                     d_a.get(), d_dt.get(), d_norm_w.get(),
-                                     kKHeads, kVHeads, kEps, nullptr,
-                                     current_out.get() - kZ, out_q8.get()))
-            throw std::runtime_error("GDN batch launch failed");
+          CheckFusedBatch(
+              [&](void* fused) {
+                if (!q::GatedDeltaNetBatch(
+                        batch_items.get(), items.size(), kTokens, 2U, kChannels,
+                        kZ, d_conv_w.get(), d_a.get(), d_dt.get(),
+                        d_norm_w.get(), kKHeads, kVHeads, kEps, nullptr,
+                        current_out.get() - kZ, out_q8.get(), fused))
+                  throw std::runtime_error("GDN batch launch failed");
+              },
+              {{current_state.get(), current_state.bytes()},
+               {current_conv.get(), current_conv.bytes()},
+               {current_out.get(), current_out.bytes()},
+               {state_snaps.get(), state_snaps.bytes()},
+               {conv_snaps.get(), conv_snaps.bytes()},
+               {out_q8.get(), out_q8.bytes()}});
           return;
         }
         q::GatedDeltaNet(d_qkv.get(), kChannels, d_z.get(), kZ,
@@ -585,12 +647,20 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           CheckHip(hipMemcpy(batch_items.get(), items.data(),
                              batch_items.bytes(), hipMemcpyHostToDevice),
                    "batch descriptors");
-          if (!q::GatedDeltaNetBatch(batch_items.get(), items.size(), kTokens,
-                                     2U, kChannels, kZ, d_conv_w.get(),
-                                     d_a.get(), d_dt.get(), d_norm_w.get(),
-                                     kKHeads, kVHeads, kEps, nullptr))
-            throw std::runtime_error("GDN batch launch failed");
-          CheckHip(hipDeviceSynchronize(), "chained batch");
+          CheckFusedBatch(
+              [&](void* fused) {
+                if (!q::GatedDeltaNetBatch(
+                        batch_items.get(), items.size(), kTokens, 2U, kChannels,
+                        kZ, d_conv_w.get(), d_a.get(), d_dt.get(),
+                        d_norm_w.get(), kKHeads, kVHeads, kEps, nullptr,
+                        nullptr, nullptr, fused))
+                  throw std::runtime_error("GDN batch launch failed");
+              },
+              {{current_state.get(), current_state.bytes()},
+               {current_conv.get(), current_conv.bytes()},
+               {current_out.get(), current_out.bytes()},
+               {ring.get(), ring.bytes()},
+               {conv_snaps.get(), conv_snaps.bytes()}});
         };
         const auto item = [&](std::uint32_t n, q::RollbackRows convs,
                               float* ring_rows, const float* history,
@@ -970,185 +1040,6 @@ void CheckSplitPasses(std::uint32_t tokens, SplitOutput mode,
                 : mode == SplitOutput::kHalf ? "F16"
                                              : "Q8")
             << "): exact\n";
-}
-
-// The chunked prefill recurrence (GdnChunked): against the token
-// recurrence at a tolerance (F16 operands), and exact within itself. A pass
-// split anywhere, the second part starting from the first's pending rows,
-// gives every row and the chunk-start state and pending rows of the
-// single pass, bit for bit; an in-pass checkpoint holds what a pass ending
-// there leaves; folding the pending rows in lands near the token
-// recurrence's final state.
-void CheckChunkedPasses(std::uint32_t tokens, SplitOutput mode,
-                        std::initializer_list<std::uint32_t> prefixes) {
-  const std::size_t qkv_count = std::size_t{tokens} * kChannels;
-  const std::size_t state_count = std::size_t{kVHeads} * kDim * kDim;
-  const std::size_t conv_count = std::size_t{kKernel - 1} * kChannels;
-  const std::size_t out_count = std::size_t{tokens} * kZ;
-  const std::uint32_t row_floats =
-      q::GdnPendingRowFloats(kKHeads, kVHeads, kDim);
-  const std::size_t rows_count = std::size_t{q::kGdnPendingRows} * row_floats;
-  const auto qkv = MakeValues(qkv_count, 0x5C117001U, 1.0F);
-  const auto z = MakeValues(out_count, 0x5C117002U, 2.0F);
-  const auto alpha_beta =
-      MakeValues(std::size_t{tokens} * 2 * kVHeads, 0x5C117003U, 2.0F);
-  const auto conv_w =
-      MakeValues(std::size_t{kChannels} * kKernel, 0x5C117004U, 0.5F);
-  const auto a = MakeValues(kVHeads, 0x5C117005U, 1.0F, -1.5F);
-  const auto dt = MakeValues(kVHeads, 0x5C117006U, 1.0F);
-  const auto norm_w = MakeValues(kDim, 0x5C117007U, 0.5F, 1.0F);
-  const auto conv_state = MakeValues(conv_count, 0x5C117008U, 1.0F);
-  const auto state = MakeValues(state_count, 0x5C117009U, 0.1F);
-  HipBuffer<float> d_qkv(qkv_count), d_z(out_count);
-  HipBuffer<float> d_alpha_beta(alpha_beta.size()), d_conv_w(conv_w.size());
-  HipBuffer<float> d_a(kVHeads), d_dt(kVHeads), d_norm_w(kDim);
-  HipBuffer<float> d_scratch(std::size_t{tokens + kKernel} * kChannels);
-  HipBuffer<float> d_qn(std::size_t{tokens} * kKHeads * kDim);
-  HipBuffer<float> d_kn(std::size_t{tokens} * kKHeads * kDim);
-  HipBuffer<float> d_raw(std::size_t{tokens} * kVHeads * kDim);
-  HipBuffer<float> d_t(
-      q::GdnChunkScratchT(tokens + q::kGdnPendingRows, kVHeads));
-  HipBuffer<float> d_g(
-      q::GdnChunkScratchG(tokens + q::kGdnPendingRows, kVHeads));
-  HipBuffer<float> d_conv_state(conv_count), d_state(state_count);
-  HipBuffer<float> d_rows(rows_count), d_check_rows(rows_count);
-  HipBuffer<float> d_fold_rows(rows_count);
-  HipBuffer<float> d_check_state(state_count), d_check_conv(conv_count);
-  const std::size_t out_bytes =
-      mode == SplitOutput::kQ8
-          ? ((tokens + kQ8TileTokens - 1) / kQ8TileTokens) * (kZ / 32) *
-                kQ8TileBytes
-          : std::size_t{tokens} * kHalfStride * sizeof(float);
-  HipBuffer<std::uint8_t> d_out(out_bytes);
-  Upload(&d_qkv, qkv);
-  Upload(&d_z, z);
-  Upload(&d_alpha_beta, alpha_beta);
-  Upload(&d_conv_w, conv_w);
-  Upload(&d_a, a);
-  Upload(&d_dt, dt);
-  Upload(&d_norm_w, norm_w);
-  // Rows [first, first + count) after `pending` rows; a nonzero `check`
-  // captures a checkpoint after that many of the pass's rows.
-  const auto pass = [&](std::uint32_t first, std::uint32_t count,
-                        std::uint32_t pending, bool chunk,
-                        std::uint32_t check = 0) {
-    CheckHip(hipMemset(d_out.get(), 0, out_bytes), "output reset");
-    void* out = d_out.get();
-    q::GdnChunked chunked{d_rows.get(), pending, d_t.get(), d_g.get()};
-    q::GdnCheckpoint checkpoint;
-    if (check != 0) {
-      checkpoint.state[0] = d_check_state.get();
-      checkpoint.history[0] = d_check_conv.get();
-      checkpoint.rows[0] = d_check_rows.get();
-      checkpoint.tokens[0] = check;
-      checkpoint.count = 1;
-    }
-    if (!q::GatedDeltaNet(
-            d_qkv.get() + std::size_t{first} * kChannels, kChannels,
-            d_z.get() + std::size_t{first} * kZ, kZ,
-            d_alpha_beta.get() + std::size_t{first} * 2 * kVHeads,
-            d_conv_w.get(), d_a.get(), d_dt.get(), d_norm_w.get(),
-            d_conv_state.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
-            d_raw.get(), d_state.get(),
-            mode == SplitOutput::kF32 ? static_cast<float*>(out) : nullptr,
-            mode == SplitOutput::kQ8 ? out : nullptr, {}, {}, count, kKHeads,
-            kVHeads, kDim, kKernel, true, false, kEps, nullptr,
-            mode == SplitOutput::kHalf ? static_cast<__half*>(out) : nullptr,
-            checkpoint, mode == SplitOutput::kHalf ? kHalfStride : 0, nullptr,
-            nullptr, nullptr, {}, {}, chunk ? &chunked : nullptr))
-      throw std::runtime_error("chunked GDN launch refused");
-    CheckHip(hipDeviceSynchronize(), "chunked pass");
-    std::vector<std::uint8_t> bytes(out_bytes);
-    CheckHip(
-        hipMemcpy(bytes.data(), d_out.get(), out_bytes, hipMemcpyDeviceToHost),
-        "pass output");
-    return bytes;
-  };
-  const auto pending_rows = [&](HipBuffer<float>* rows, std::uint32_t count) {
-    auto all = Download(rows, rows_count);
-    all.resize(std::size_t{count} * row_floats);
-    return all;
-  };
-  const std::string label = std::to_string(tokens) + " rows";
-  // The token recurrence.
-  Upload(&d_conv_state, conv_state);
-  Upload(&d_state, state);
-  const auto token_out = pass(0, tokens, 0, false);
-  const auto token_state = Download(&d_state, state_count);
-  // One chunked pass.
-  Upload(&d_conv_state, conv_state);
-  Upload(&d_state, state);
-  const auto out = pass(0, tokens, 0, true);
-  const auto chunk_state = Download(&d_state, state_count);
-  const auto chunk_conv = Download(&d_conv_state, conv_count);
-  const std::uint32_t left = tokens % q::kGdnChunkRows;
-  const auto chunk_rows = pending_rows(&d_rows, left);
-  if (mode == SplitOutput::kF32) {
-    std::vector<float> want(out_count);
-    std::vector<float> got(out_count);
-    std::memcpy(want.data(), token_out.data(), out_count * sizeof(float));
-    std::memcpy(got.data(), out.data(), out_count * sizeof(float));
-    const double error = WorstOverRms(want, got);
-    std::cout << "chunked GDN " << label << ": output worst/rms " << error
-              << '\n';
-    if (!(error < 5e-2))
-      throw std::runtime_error("chunked GDN output is off (" + label + ")");
-  }
-  CheckHip(hipMemcpy(d_fold_rows.get(), d_rows.get(),
-                     rows_count * sizeof(float), hipMemcpyDeviceToDevice),
-           "rows copy");
-  if (!q::GdnAdvancePending(d_state.get(), d_fold_rows.get(), left, d_t.get(),
-                            d_g.get(), d_a.get(), d_dt.get(), kKHeads, kVHeads,
-                            kDim, kEps, nullptr))
-    throw std::runtime_error("pending rows refused");
-  CheckHip(hipDeviceSynchronize(), "advance");
-  const double state_error =
-      WorstOverRms(token_state, Download(&d_state, state_count));
-  std::cout << "chunked GDN " << label << ": advanced state worst/rms "
-            << state_error << '\n';
-  if (!(state_error < 5e-2))
-    throw std::runtime_error("advanced chunked state is off (" + label + ")");
-  for (const std::uint32_t prefix : prefixes) {
-    const std::string split =
-        std::to_string(prefix) + " + " + std::to_string(tokens - prefix);
-    Upload(&d_conv_state, conv_state);
-    Upload(&d_state, state);
-    const auto head = pass(0, prefix, 0, true);
-    for (std::uint32_t r = 0; r < prefix; ++r)
-      if (OutputRow(head, mode, r) != OutputRow(out, mode, r))
-        throw std::runtime_error("chunked head rows depend on the split (" +
-                                 split + ")");
-    const std::uint32_t pending = prefix % q::kGdnChunkRows;
-    const auto mid_state = Download(&d_state, state_count);
-    const auto mid_conv = Download(&d_conv_state, conv_count);
-    const auto mid_rows = pending_rows(&d_rows, pending);
-    const auto tail = pass(prefix, tokens - prefix, pending, true);
-    for (std::uint32_t r = 0; r < tokens - prefix; ++r)
-      if (OutputRow(tail, mode, r) != OutputRow(out, mode, prefix + r))
-        throw std::runtime_error("chunked rows depend on the split (" + split +
-                                 ")");
-    if (Download(&d_state, state_count) != chunk_state ||
-        Download(&d_conv_state, conv_count) != chunk_conv ||
-        pending_rows(&d_rows, left) != chunk_rows)
-      throw std::runtime_error("chunked state depends on the split (" + split +
-                               ")");
-    // The whole pass with a checkpoint at the split.
-    Upload(&d_conv_state, conv_state);
-    Upload(&d_state, state);
-    pass(0, tokens, 0, true, prefix);
-    if (Download(&d_check_state, state_count) != mid_state ||
-        Download(&d_check_conv, conv_count) != mid_conv ||
-        pending_rows(&d_check_rows, pending) != mid_rows)
-      throw std::runtime_error(
-          "chunked checkpoint differs from a pass "
-          "ending there (" +
-          split + ")");
-  }
-  std::cout << "chunked GDN " << label << " ("
-            << (mode == SplitOutput::kF32    ? "F32"
-                : mode == SplitOutput::kHalf ? "F16"
-                                             : "Q8")
-            << "): splits and checkpoints exact\n";
 }
 
 /// A decode pass as one launch (GdnDecodeFusedKernel) against the separate
@@ -1625,12 +1516,6 @@ int main() {
       CheckSplitPasses(99, mode, {1U, 7U, 8U, 9U, 40U});
     // Several hundred windows; prefixes end at every position of a window.
     CheckSplitPasses(1031, SplitOutput::kHalf, {1U, 2U, 3U, 4U, 5U, 515U});
-    CheckChunkedPasses(99, SplitOutput::kF32,
-                       {1U, 31U, 32U, 33U, 63U, 64U, 98U});
-    CheckChunkedPasses(99, SplitOutput::kHalf, {1U, 3U, 5U, 40U, 91U});
-    CheckChunkedPasses(99, SplitOutput::kQ8, {1U, 3U, 5U, 40U, 91U});
-    CheckChunkedPasses(1031, SplitOutput::kHalf, {1U, 2U, 31U, 513U, 1000U});
-    CheckChunkedPasses(20, SplitOutput::kF32, {1U, 7U, 19U});
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

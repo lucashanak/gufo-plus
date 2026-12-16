@@ -10,6 +10,7 @@ add_library(gufo_qwen_kernels STATIC
   attention_tile.hip
   attention_wmma.hip
   kv8_store.hip
+  attention_wmma_decode.hip
   dflash_kernels.hip
   embed.hip
   fused.hip

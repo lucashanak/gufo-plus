@@ -86,6 +86,59 @@ completion equals its isolated single-user AR run.
 
 ![Multiple users, DSpark](artifacts/charts/multi-dspark.svg)
 
+## TP2 pair
+
+Measured December 16, 2026 on two Strix Halo `gfx1151` hosts with 128 GiB
+each, joined by two USB4 cables (one USB4 RDMA device, GID 1;
+[setup](ROCM.md#tp2-pair)), against one of them alone. Unsloth `UD-Q2_K_XL`
+(185.8 GiB, `Q5_K` Engram on disk), Lucebox's DSpark drafter, HTTP, greedy,
+thinking on, `--context 32768 --sessions 1`. The pair runs with
+`--cache-ram-bytes 4294967296` and keeps every expert resident; one host
+streams its experts through a 90 GiB expert cache (84 GiB with the drafter).
+Decode is 12 chat prompts × 400 tokens, one run each, and every reply is
+identical between the pair and one host. Prefill is one cold prompt per size
+on a fresh server, `max_tokens` 1.
+
+| Workload | One host | TP2 pair | Gain |
+| --- | ---: | ---: | ---: |
+| Decode, AR, median (range) | 11.41 (9.22-13.21) tok/s | 24.61 (23.54-24.77) tok/s | 2.16× |
+| Decode, DSpark, median (range) | 12.51 (10.39-14.40) tok/s | 39.44 (29.08-46.94) tok/s | 3.15× |
+| Prefill, 2,817 tokens | 205.8 tok/s | 1,318.2 tok/s | 6.41× |
+| Prefill, 7,934 tokens | 298.6 tok/s | 1,528.0 tok/s | 5.12× |
+| Prefill, 28,499 tokens | 566.0 tok/s | 1,837.2 tok/s | 3.25× |
+
+The pair's first AR reply (20.56 tok/s) runs while its kernels warm up; its
+median and range exclude it. One host's AR row is the branch leg of the
+alternated `main` / branch run. Prefill on a pair that has just served the 12 decode
+replies was 1,270.4 / 1,462.8 / 1,748.3 tok/s, 3.6-4.8% lower than on a fresh
+pair; the cause is not known. Raw results are in `artifacts/tp2/`: the pair's
+decode, DSpark, prefill and long-prompt runs, and one host's prefill, DSpark
+and the alternated `main` / branch runs ([exactness](QUALITY.md#tp2-exactness)).
+
+## Text LoRA overhead
+
+As of December 16, 2026, on Strix Halo: the 1214 `UD-IQ2_XXS`, streamed, one
+session, autoregressive and greedy, without the prompt cache. The adapter has
+rank 1 on all 122 accepted projections. Each value is the mean of two to four
+server runs' medians, in balanced order, after warm-up requests.
+
+| Workload | No adapter | Adapter at scale 1 | Change |
+| --- | --- | --- | --- |
+| Prefill of a long document | 1,093.6 tokens/s | 1,075.4 tokens/s | −1.7% |
+| Decode after it | 19.19 tokens/s | 18.84 tokens/s | −1.8% |
+| Decode after a short prompt | 19.77 tokens/s | 19.45 tokens/s | −1.6% |
+
+With DSpark the drafter keeps its original weights, so an adapter can also
+change how many of its tokens are accepted. Six prompts (code, document
+summary, explanation, maths, story, chat) of up to 256 reply tokens, two
+rounds, at scale 1. One prompt's speed varied by up to 23% between rounds.
+
+| Adapter | Accepted | Tokens per round | Decode | Change |
+| --- | --- | --- | --- | --- |
+| None | 71.4% | 2.66 | 29.1 tokens/s | |
+| Rank 1, all projections | 70.3% | 2.58 | 28.8 tokens/s | −1.0% |
+| Rank 8, 14 layers | 69.6% | 2.56 | 28.3 tokens/s | −2.9% |
+
 ## Loading time
 
 One session, context capacity 262,144, DSpark. Cold model files (page cache

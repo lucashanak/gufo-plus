@@ -21,7 +21,6 @@
 namespace gufo::hip {
 namespace {
 
-constexpr std::size_t kMaxTargetLayerTaps = 5;
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;
@@ -421,7 +420,11 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   AddAllocation(maximum_weight, sizeof(hip_bfloat16), &scratch);
 
   auto& state = usage.request_state_bytes;
-  CheckedAdd(KvBytes(config, max_context, policy), &state);
+  const auto declaration = DeclareState(config, max_context, policy);
+  const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
+                                               : gufo::mem::StateBytes::kSize;
+  CheckedAdd(declaration.ContextBytes(count), &state);
+  CheckedAdd(declaration.Bytes(LoraScratchId(config), count), &scratch);
 
   CheckedAdd(RecurrentStateBytes(config, policy), &state);
   return usage;
@@ -437,6 +440,10 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   gufo::mem::StateDeclaration state(kKvTileRows);
   const std::size_t planes =
       CheckedMultiply(2, config.FullAttentionLayerCount());
+  if (planes == 0) {
+    (void)state.Fixed(kLoraScratchBytes);
+    return state;
+  }
   (void)state.Context(
       {.row_bytes = fp16 ? policy.AttentionKvRowBytes(CheckedMultiply(
                                config.num_key_value_heads, config.head_dim))
@@ -448,6 +455,7 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   const auto& shape = state.buffer(0).shape;
   (void)CheckedMultiply(CheckedMultiply(shape.segments, shape.rows),
                         shape.row_bytes);
+  (void)state.Fixed(kLoraScratchBytes);
   return state;
 }
 
@@ -502,7 +510,12 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
           policy_.AttentionKvRowBytes(std::size_t{config_.num_key_value_heads} *
                                       config_.head_dim)),
       2);
-  return GetMemoryUsage().request_state_bytes - unused;
+  // Snapshots copy exact rows; the state claim rounds KV up to whole pages
+  // where state is demand-mapped (KvBytes), which a snapshot never holds.
+  const auto exact_kv = DeclareState(config_, max_context_, policy_)
+                            .ContextBytes(gufo::mem::StateBytes::kSize);
+  const auto kv_padding = KvBytes(config_, max_context_, policy_) - exact_kv;
+  return GetMemoryUsage().request_state_bytes - kv_padding - unused;
 }
 
 void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
@@ -884,11 +897,15 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     if (!state_)
       throw std::runtime_error("Qwen K/V allocation failed: " + kv_error);
     account_ = state_->account();
+    // The first buffer is fixed scratch on recurrent-only stacks. A fixed
+    // buffer has no region and both K/V pointers stay null.
     kv_region_ = state_->region(0);
-    if (fp16_kv)
-      d_attention_kv_f16 = kv_region_->data();
-    else
-      d_kv_cache = static_cast<float*>(kv_region_->data());
+    if (kv_region_) {
+      if (fp16_kv)
+        d_attention_kv_f16 = kv_region_->data();
+      else
+        d_kv_cache = static_cast<float*>(kv_region_->data());
+    }
 
     const std::size_t total_conv =
         num_layers * ssm_qkv_size * config_.ssm_conv_kernel;

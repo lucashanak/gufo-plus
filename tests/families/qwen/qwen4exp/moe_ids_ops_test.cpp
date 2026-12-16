@@ -379,7 +379,8 @@ void CheckRouterFused(gufo::models::qwen4exp::rocm::WeightType type,
 /// (anchor, expert, tokens, masks), multi- and single-token lists apart.
 using RouteGroup = std::vector<std::int32_t>;
 void HostSplit(const std::vector<std::int32_t>& ids, int tokens, int used,
-               std::vector<RouteGroup>* multi, std::vector<RouteGroup>* single) {
+               std::vector<RouteGroup>* multi,
+               std::vector<RouteGroup>* single) {
   for (int anchor = 0; anchor < tokens * used; ++anchor) {
     const int expert = ids[anchor];
     const int first = anchor / used;
@@ -453,8 +454,9 @@ void CheckRouterBatch(gufo::models::qwen4exp::rocm::WeightType type,
   for (std::uint32_t t = 0; t < tokens; ++t)
     for (std::uint32_t i = 0; i < kCols; ++i)
       x[std::size_t{t} * kCols + i] =
-          t >= 2 && t % 2 == 0 ? x[std::size_t{t / 3} * kCols + i] + 0.01F * next()
-                               : 2.0F * next();
+          t >= 2 && t % 2 == 0
+              ? x[std::size_t{t / 3} * kCols + i] + 0.01F * next()
+              : 2.0F * next();
   const std::uint32_t slots = tokens * kTop;
   const std::size_t logit_bytes = std::size_t{tokens} * kRows * sizeof(float);
   const std::size_t group_ints = 2 + 2 * std::size_t{slots} * 18;
@@ -498,10 +500,10 @@ void CheckRouterBatch(gufo::models::qwen4exp::rocm::WeightType type,
     CheckHip(hipMemcpy(bytes.data() + logit_bytes, d_weights[route],
                        std::size_t{slots} * 4, hipMemcpyDeviceToHost),
              "download weights");
-    CheckHip(hipMemcpy(bytes.data() + logit_bytes + std::size_t{slots} * 4,
-                       d_ids[route], std::size_t{slots} * 4,
-                       hipMemcpyDeviceToHost),
-             "download ids");
+    CheckHip(
+        hipMemcpy(bytes.data() + logit_bytes + std::size_t{slots} * 4,
+                  d_ids[route], std::size_t{slots} * 4, hipMemcpyDeviceToHost),
+        "download ids");
     return bytes;
   };
   const auto reference = download(0);
@@ -558,8 +560,7 @@ void CheckRouterBatch(gufo::models::qwen4exp::rocm::WeightType type,
     CheckHip(hipMemcpy(groups.data(), d_groups, group_ints * 4,
                        hipMemcpyDeviceToHost),
              "download groups");
-    CheckHip(hipMemcpy(order.data(), d_order,
-                       (2 * slots + 1 + runs.size()) * 4,
+    CheckHip(hipMemcpy(order.data(), d_order, (2 * slots + 1 + runs.size()) * 4,
                        hipMemcpyDeviceToHost),
              "download order");
     order.resize(2 * slots + 1 + runs.size());

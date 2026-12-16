@@ -10,26 +10,43 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
+#include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/platform/prefault.hpp>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
+constexpr std::size_t AttentionSite(std::size_t block) {
+  return block * 2;
+}
+constexpr std::size_t ExpertSite(std::size_t block) {
+  return block * 2 + 1;
+}
+constexpr std::uint32_t kEmbeddingSite = 2 * Inkling2Config::kPhysLayers;
 
 namespace kk = hip;
 namespace fs = fast;
 
 constexpr int kEmbd = 2304;
+// Steering shares the attention and expert site numbers: ablation projects
+// both writes, addition lands on the attention write (the only one every
+// route keeps in F32 before its post-conv).
+::gufo::hip::SteeringRows SteerRows(int rows, const int* experts = nullptr) {
+  return {static_cast<std::uint32_t>(rows), 0, kEmbd, experts};
+}
 constexpr int kQ = 3072;   // 24 heads x 128
 constexpr int kKV = 1024;  // 8 heads x 128
 constexpr int kRel = 384;  // 24 heads x 16
@@ -155,6 +172,7 @@ struct In {
 }  // namespace
 
 struct Engine::Impl {
+  ::gufo::hip::DeviceLoraModel lora_model;
   Engine* eng = nullptr;
   const Inkling2Config* cfg = nullptr;
   const Inkling2Weights* w = nullptr;
@@ -272,6 +290,8 @@ struct Engine::Impl {
   float *Qb, *Kb, *Vb, *Rb, *Gb, *Sb, *Ob, *AOp, *AO, *h, *hn, *mixf, *rlog,
       *wts;
   float *dynK, *dynV, *gu, *act, *ye, *moe;
+  // Per-token steering scales of the ubatch's attention or expert write.
+  float* p_steer_scale;
   int* ids_d;
   int* tok_d;
   int* off_d;
@@ -348,7 +368,9 @@ struct Engine::Impl {
   // device argmax and GPU linear sampler workspaces
   float* d_amax_ws = nullptr;
   int* d_amax = nullptr;
-  int* h_amax = nullptr;    // pinned
+  int* h_amax = nullptr;  // pinned
+  // Per-row LoRA/steering logit status of a step (CheckAdaptedRows), pinned.
+  std::uint32_t* h_lora_status = nullptr;
   float* h_rows = nullptr;  // pinned [kMaxB][vocab]: a verification's logits
   float* d_ls_temp = nullptr;
   float* d_ls_minp = nullptr;
@@ -378,6 +400,10 @@ struct Engine::Impl {
   // rows per decode step: sessions of a batch (up to kMaxDecodeBatch) or one
   // session's verification rows (up to kMaxVerifyRows)
   static constexpr int kMaxB = 64;
+  static_assert(kMaxVerifyRows <=
+                ::gufo::hip::kLoraScratchFloats / ::gufo::hip::kLowRankMaxRank);
+  static_assert(kMaxB <=
+                ::gufo::hip::kLoraScratchFloats / ::gufo::hip::kLowRankMaxRank);
   // rows a weight GEMV or attention launch takes; wider steps run as
   // consecutive launches of at most this many rows (same per-row arithmetic)
   static constexpr int kChunk = 8;
@@ -641,6 +667,8 @@ struct Engine::Impl {
         (void)hipEventDestroy(e);
     if (h_amax)
       (void)hipHostFree(h_amax);
+    if (h_lora_status)
+      (void)hipHostFree(h_lora_status);
     if (h_rows)
       (void)hipHostFree(h_rows);
     if (h_ls_temp)
@@ -701,6 +729,7 @@ struct Engine::Impl {
     Sb = NewBuf(u * 24);
     Ob = NewBuf(u * kQ);
     AOp = NewBuf(u * kEmbd);
+    p_steer_scale = NewBuf(u);
     AO = NewBuf(u * kEmbd);
     h = NewBuf(u * kEmbd);
     hn = NewBuf(u * kEmbd);
@@ -858,6 +887,7 @@ struct Engine::Impl {
     for (auto& b : d_blk)
       b = NewBuf(B * kEmbd);
     d_moe_part = NewBuf(B * 8 * kEmbd);
+    d_steer_scale = NewBuf(2 * kMaxB);
     d_ids8 = NewInts(B * 8);
     d_qa = NewRaw(B * 3 * fs::kQaBytesPerVector);
     d_qs = NewBuf(B * 3 * fs::kQsFloatsPerVector);
@@ -874,6 +904,9 @@ struct Engine::Impl {
     d_amax_ws = NewBuf(B * 64 * 2);
     d_amax = NewInts(B);
     Check(hipHostMalloc(reinterpret_cast<void**>(&h_amax), B * sizeof(int)),
+          "pinned");
+    Check(hipHostMalloc(reinterpret_cast<void**>(&h_lora_status),
+                        B * sizeof(std::uint32_t)),
           "pinned");
     Check(hipHostMalloc(reinterpret_cast<void**>(&h_rows),
                         B * cfg->n_vocab_text * sizeof(float)),
@@ -1041,6 +1074,7 @@ struct Engine::Impl {
   /// convolutions follow the attention); the last 3 rows, which the
   /// convolution histories keep, always run. Every kernel is per row, so the
   /// rows that run are bit-identical.
+  template<bool Adapted>
   void Layer(Session& ss, int ip, int slot_idx,
              const float* msg /*[T][4][2304] or null*/,
              const std::function<void()>& side = {}, int need_from = 0) {
@@ -1353,6 +1387,28 @@ struct Engine::Impl {
     } else {
       G(L.attn_output, Ob, kQ, AOp, kEmbd, T);
     }
+    if constexpr (Adapted) {
+      if (F.oproj)
+        ss.lora_->AddFp16(AttentionSite(ip), p_ob16, AOp, T,
+                          ::gufo::hip::LowRankRegime::Matrix, s);
+      else
+        ss.lora_->Add(AttentionSite(ip), Ob, AOp, T,
+                      ::gufo::hip::LowRankRegime::Matrix, s);
+    }
+    // A steering-only plan steers the write as its consumers read it.
+    const ::gufo::hip::SteeringTerm attn_steer =
+        PrefillSteer<Adapted>(ss, AttentionSite(ip));
+    const float* attn_sv = attn_steer.v;
+    const float* attn_ss = nullptr;
+    if constexpr (Adapted) {
+      if (attn_sv != nullptr) {
+        ::gufo::hip::LaunchSteerRowScales(AOp, 1, static_cast<std::uint32_t>(T),
+                                          kEmbd, attn_steer, p_steer_scale, s);
+        attn_ss = p_steer_scale;
+      } else {
+        ss.lora_->Steer(AttentionSite(ip), AOp, SteerRows(T), s);
+      }
+    }
     // E. residual / block bookkeeping
     if (ubatch_cps != nullptr) {
       for (const auto& cp : *ubatch_cps) {
@@ -1361,16 +1417,18 @@ struct Engine::Impl {
         float* dst =
             cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
         kk::ConvStateCapture(s, AOp, cs + kConvOffAttn * 3,
-                             dst + kConvOffAttn * 3, cp.local_t, kEmbd);
+                             dst + kConvOffAttn * 3, cp.local_t, kEmbd, attn_sv,
+                             attn_ss);
       }
     }
     if (ip % cfg->attn_res_block != 0) {
       fs::ConvAdd(s, AOp, cs + kConvOffAttn * 3, DF(L.attn_post_conv), cur, T,
-                  kEmbd, 1.0f / std::sqrt(5.0f));
+                  kEmbd, 1.0f / std::sqrt(5.0f), attn_sv, attn_ss);
     } else {
       kk::Conv(s, AOp, cs + kConvOffAttn * 3, DF(L.attn_post_conv), nullptr, AO,
-               T, kEmbd, 128, 1.0f / std::sqrt(5.0f));
-      kk::ConvStateUpdate(s, AOp, cs + kConvOffAttn * 3, T, kEmbd);
+               T, kEmbd, 128, 1.0f / std::sqrt(5.0f), attn_sv, attn_ss);
+      kk::ConvStateUpdate(s, AOp, cs + kConvOffAttn * 3, T, kEmbd, attn_sv,
+                          attn_ss);
       // The partial sum so far becomes a finished block; the next one starts at
       // the attention output. Nothing before this point writes `cur`, so
       // swapping buffers replaces two copies.
@@ -1438,7 +1496,18 @@ struct Engine::Impl {
                   cfg->rms_eps, F.moe >= 0 ? p_h16 : nullptr);
 
     // G. MoE
-    if (Moe(L, lf[ip], side)) {
+    if (Moe<Adapted>(L, lf[ip], side, ss.lora_.get(), ExpertSite(ip))) {
+      // Expert pair rows: the token's weighted sum is steered as the tail
+      // forms it.
+      const ::gufo::hip::SteeringTerm moe_steer =
+          PrefillSteer<Adapted>(ss, ExpertSite(ip));
+      const float* moe_ss = nullptr;
+      if (moe_steer.v != nullptr) {
+        ::gufo::hip::LaunchSteerPairScales(ye, wts, 8,
+                                           static_cast<std::uint32_t>(T), kEmbd,
+                                           moe_steer, p_steer_scale, s);
+        moe_ss = p_steer_scale;
+      }
       if (ubatch_cps != nullptr) {
         for (const auto& cp : *ubatch_cps) {
           if (cp.conv == nullptr)
@@ -1446,12 +1515,12 @@ struct Engine::Impl {
           float* dst =
               cp.conv + static_cast<std::size_t>(slot_idx) * kConvChannels * 3;
           fs::MoeTailStateCapture(s, ye, cs + kConvOffFfn * 3,
-                                  dst + kConvOffFfn * 3, cp.local_t, kEmbd,
-                                  wts);
+                                  dst + kConvOffFfn * 3, cp.local_t, kEmbd, wts,
+                                  moe_steer.v, moe_ss);
         }
       }
       fs::MoeTail(s, ye, cs + kConvOffFfn * 3, DF(L.ffn_post_conv), cur, T,
-                  kEmbd, 1.0f / std::sqrt(5.0f), wts);
+                  kEmbd, 1.0f / std::sqrt(5.0f), wts, moe_steer.v, moe_ss);
     } else {
       if (ubatch_cps != nullptr) {
         for (const auto& cp : *ubatch_cps) {
@@ -1508,8 +1577,22 @@ struct Engine::Impl {
   /// The routed experts of the ubatch. True: the fast kernels left the per-slot
   /// rows in `ye` (the caller fuses their sum into the tail, MoeTail); false:
   /// the sum is in `moe`.
+  /// The term a fused steering-only plan (FusesSteering) applies at `site`
+  /// of a prefill ubatch; none for a stock pass or any other plan.
+  template<bool Adapted, typename S>
+  ::gufo::hip::SteeringTerm PrefillSteer(const S& ss,
+                                         std::uint32_t site) const {
+    if constexpr (Adapted) {
+      if (FusesSteering(ss.lora_.get()))
+        return ss.lora_->SoleSteer(site);
+    }
+    return {};
+  }
+
+  template<bool Adapted>
   bool Moe(const LayerWeights& L, const LayerFast& F,
-           const std::function<void()>& side) {
+           const std::function<void()>& side,
+           const ::gufo::hip::DeviceLoraPlan* plan, std::size_t site) {
     const int E = static_cast<int>(cfg->n_expert),
               K = static_cast<int>(cfg->n_expert_used);
     const int nff = static_cast<int>(cfg->n_ff_expert);
@@ -1539,6 +1622,19 @@ struct Engine::Impl {
       fs::MoeDownPrefill(s, F.moe, tile, D(L.ffn_down_exps),
                          L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr,
                          p_act16, ye, mws, max_items, kEmbd);
+      // `ye` holds unweighted F16 pair rows; MoeTail applies the weights.
+      if constexpr (Adapted) {
+        plan->AddIndexedFp16(site, p_act16, ye, P,
+                             {ids_d,
+                              nullptr,
+                              mws.pair,
+                              ::gufo::hip::LowRankRegime::Matrix,
+                              {mws.goff, cfg->n_expert, nullptr}},
+                             s);
+        // A fused plan steers the slot sums in the tail (see Ubatch).
+        if (!FusesSteering(plan))
+          plan->SteerFp16(site, ye, SteerRows(P, ids_d), s);
+      }
       return true;
     }
     fs::RouteBuild(s, ids_d, P, E, off_d, sorted_d);
@@ -1553,7 +1649,11 @@ struct Engine::Impl {
                 kEmbd, nff, E,
                 L.ffn_down_scale ? DF(L.ffn_down_scale) : nullptr, act, nff, 0,
                 sorted_d, off_d, ye, kEmbd, P);
+    if constexpr (Adapted)
+      plan->AddIndexed(site, act, ye, P, {ids_d, nullptr, nullptr}, s);
     kk::MoeCombine(s, ye, wts, moe, kEmbd, T, K);
+    if constexpr (Adapted)
+      plan->Steer(site, moe, SteerRows(T), s);
     return false;
   }
 
@@ -1573,6 +1673,73 @@ struct Engine::Impl {
              rows ? rows : static_cast<int>(wt.ne[1]), 1);
   }
 
+  /// A steering-only plan fused into this decode step's ConvResid launches
+  /// (DecodeNImpl<false>, VerifyNImpl<false>): set while the step is built or
+  /// captured.
+  const ::gufo::hip::DeviceLoraPlan* steer_ = nullptr;
+  struct SteerScope {
+    Impl* impl;
+    SteerScope(Impl* i, const ::gufo::hip::DeviceLoraPlan* plan) : impl(i) {
+      impl->steer_ = plan;
+    }
+    ~SteerScope() { impl->steer_ = nullptr; }
+  };
+  /// Key bit of the graphs that bake steer_'s terms.
+  static constexpr int kSteerGraphBit = 1 << 30;
+  /// SteeringGraphIdentity of the steered graphs in graphs/vgraphs.
+  std::uint64_t steer_graph_identity_ = 0;
+  /// Whether a plan runs the stock step with its steering fused: it only
+  /// steers, one term per site.
+  static bool FusesSteering(const ::gufo::hip::DeviceLoraPlan* plan) {
+    return plan != nullptr && plan->SteeringOnly() && plan->OneSteerPerSite();
+  }
+  /// Drops the steered graphs when `plan` (if any) steers differently.
+  void SteerGraphs(const ::gufo::hip::DeviceLoraPlan* plan) {
+    if (plan == nullptr ||
+        steer_graph_identity_ == plan->SteeringGraphIdentity())
+      return;
+    for (auto* map : {&graphs, &vgraphs})
+      for (auto it = map->begin(); it != map->end();)
+        if ((it->first & kSteerGraphBit) != 0) {
+          (void)hipGraphExecDestroy(it->second);
+          it = map->erase(it);
+        } else {
+          ++it;
+        }
+    std::erase_if(failed_graphs, [](int key) {
+      return ((key < 0 ? -key : key) & kSteerGraphBit) != 0;
+    });
+    steer_graph_identity_ = plan->SteeringGraphIdentity();
+  }
+  /// Adds the direction of the fused steering term at `site` (if any) to a
+  /// decode prefetch list.
+  void TouchSteer(fs::TouchList& tl, std::uint32_t site) const {
+    if (steer_ == nullptr)
+      return;
+    const auto term = steer_->SoleSteer(site);
+    tl.Add(term.v, term.v != nullptr ? kEmbd * sizeof(float) : 0);
+  }
+  /// Per-row steering scales of the attention and the expert write ([2][B]).
+  float* d_steer_scale = nullptr;
+  /// Points `ca` at the fused steering of the write at `site`. The kernel
+  /// that applies `ca` reduces each decode row's scale itself; verification
+  /// rows (`cap`: a row reads the steered inputs of the rows before it) read
+  /// the scales a pre-pass writes into `scales`.
+  void FuseSteer(fs::ConvResidArgs& ca, std::uint32_t site, float* scales) {
+    if (steer_ == nullptr)
+      return;
+    const auto term = steer_->SoleSteer(site);
+    if (term.v == nullptr)
+      return;
+    ca.steer_v = term.v;
+    ca.steer_coefficient = term.coefficient;
+    ca.steer_ablate = term.ablate ? 1 : 0;
+    if (ca.cap != nullptr) {
+      fs::ConvResidSteerScales(ds, ca, nb, scales);
+      ca.steer_scale = scales;
+    }
+  }
+
   // the post-conv + residual of the last op is deferred so that the next mix
   // can absorb it
   struct Pending {
@@ -1582,6 +1749,8 @@ struct Engine::Impl {
   void FlushPending() {
     if (!pend.on)
       return;
+    // A steered decode row without pre-pass scales takes one block per row,
+    // which reduces the row's scale itself (fs::ConvResid).
     fs::ConvResid(ds, pend.a, nb);
     pend.on = false;
   }
@@ -1618,7 +1787,9 @@ struct Engine::Impl {
     return d_blk[nblk_alloc++];
   }
 
-  void DLayer(int ip, int slot_idx, const float* msg, int bucket_ctx) {
+  template<bool Adapted>
+  void DLayer(int ip, int slot_idx, const float* msg, int bucket_ctx,
+              const ::gufo::hip::DeviceLoraPlan* plan) {
     const LayerWeights& L = w->layers[ip];
     const LayerFast& F = lf[ip];
     const bool swa = !L.is_global;
@@ -1813,6 +1984,10 @@ struct Engine::Impl {
       tl.Add(D(L.attn_output), L.attn_output.size_bytes);
       if (ctl_half)
         tl.Add(HW(L.ffn_gate_inp), L.ffn_gate_inp.size_bytes / 2);
+      // The steering direction of the attention write, which the next mix
+      // reads on the critical path.
+      if constexpr (!Adapted)
+        TouchSteer(tl, AttentionSite(ip));
       Prefetch(tl);
     }
     // C. conv + clip + KV write (in the attention launch for distinct
@@ -1926,6 +2101,11 @@ struct Engine::Impl {
                      std::min(kChunk, nb - c0));
     else
       GenericG(L.attn_output, d_ob, d_ao);
+    if constexpr (Adapted) {
+      plan->Add(AttentionSite(ip), d_ob, d_ao, nb,
+                ::gufo::hip::LowRankRegime::SmallRows, ds);
+      plan->Steer(AttentionSite(ip), d_ao, SteerRows(nb), ds);
+    }
     {
       fs::ConvResidArgs ca{};
       ca.x = d_ao;
@@ -1937,6 +2117,8 @@ struct Engine::Impl {
       ca.blk = nullptr;
       ca.cap = VCap(slot_idx);
       ca.ri = VRows();
+      if constexpr (!Adapted)
+        FuseSteer(ca, AttentionSite(ip), d_steer_scale);
       if (ip % static_cast<int>(cfg->attn_res_block) == 0) {
         ca.blk = NewBlock();
         d_states[d_ns++] = ca.blk;
@@ -1952,6 +2134,9 @@ struct Engine::Impl {
       const LayerWeights& N = w->layers[d_visits[vi + 1].ip];
       fs::TouchList tl;
       tl.Add(D(N.attn_q), N.attn_q.size_bytes);
+      // This visit's expert write direction, read by the next visit's mix.
+      if constexpr (!Adapted)
+        TouchSteer(tl, ExpertSite(ip));
       if (ctl_half && d_visits[vi + 1].msg)
         for (int j = 0; j < 3; ++j) {
           const LoopController& c = N.loop[kStreamQ + j];
@@ -2046,7 +2231,20 @@ struct Engine::Impl {
                   D(L.ffn_down_exps), kEmbd, nff, E,
                   L.ffn_down_scale ? DS(L.ffn_down_scale) : nullptr, act, nff,
                   0, sorted_d, off_d, ye, kEmbd, 8);
+      if constexpr (Adapted)
+        plan->AddIndexed(ExpertSite(ip), act, ye, 8, {d_ids8, nullptr, nullptr},
+                         ds);
       kk::MoeCombine(ds, ye, d_wts8, d_moe, kEmbd, 1, 8);
+      if constexpr (Adapted)
+        plan->Steer(ExpertSite(ip), d_moe, SteerRows(1), ds);
+    }
+    if constexpr (Adapted) {
+      if (F.moe >= 0) {
+        plan->AddIndexed(ExpertSite(ip), d_act8, d_moe_part, 8 * nb,
+                         {d_ids8, d_wts8, nullptr}, ds);
+        // Weighted partials: ablation commutes with the slot sum.
+        plan->Steer(ExpertSite(ip), d_moe_part, SteerRows(8 * nb, d_ids8), ds);
+      }
     }
     {
       fs::ConvResidArgs ca{};
@@ -2060,13 +2258,17 @@ struct Engine::Impl {
       ca.blk = nullptr;
       ca.cap = VCap(slot_idx);
       ca.ri = VRows();
+      if constexpr (!Adapted)
+        FuseSteer(ca, ExpertSite(ip), d_steer_scale + kMaxB);
       pend.on = true;
       pend.a = ca;
     }
   }
 
   /// Enqueues the whole decode step on `ds` (captured or run directly).
-  void BuildDecode(int bucket_ctx) {
+  template<bool Adapted = false>
+  void BuildDecode(int bucket_ctx,
+                   const ::gufo::hip::DeviceLoraPlan* plan = nullptr) {
     float* cur = d_cur;
     pend.on = false;
     // the visits in order (DLayer prefetches the next one's weights)
@@ -2083,12 +2285,14 @@ struct Engine::Impl {
       d_visits.push_back({ip, false});
     kk::EmbedRows(ds, static_cast<int>(w->token_embd.type), D(w->token_embd),
                   kEmbd, d_step, nb, cur, kEmbd);
+    if constexpr (Adapted)
+      plan->AddEmbedding(kEmbeddingSite, d_step, cur, nb, ds);
     kk::RmsNorm(ds, cur, kEmbd, DS(w->token_embd_norm), cur, kEmbd, kEmbd, nb,
                 cfg->rms_eps);
     nblk_alloc = 0;
     d_ns = 0;
     for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip)
-      DLayer(ip, ip, nullptr, bucket_ctx);
+      DLayer<Adapted>(ip, ip, nullptr, bucket_ctx, plan);
     FlushPending();
     Check(hipMemcpyAsync(d_prelude, cur, nb * kEmbd * 4,
                          hipMemcpyDeviceToDevice, ds),
@@ -2114,7 +2318,7 @@ struct Engine::Impl {
       for (int ip = static_cast<int>(cfg->core_start);
            ip < static_cast<int>(cfg->core_end); ++ip) {
         if (pass == 0) {
-          DLayer(ip, ip, nullptr, bucket_ctx);
+          DLayer<Adapted>(ip, ip, nullptr, bucket_ctx, plan);
         } else {
           if (ip == static_cast<int>(cfg->core_start)) {
             // The messages of every core layer of this pass come from the same
@@ -2133,16 +2337,16 @@ struct Engine::Impl {
           const int slot = static_cast<int>(cfg->n_phys) +
                            (pass - 1) * core_len +
                            (ip - static_cast<int>(cfg->core_start));
-          DLayer(
+          DLayer<Adapted>(
               ip, slot,
               d_msgs + static_cast<std::size_t>(ip - cfg->core_start) * kSCtl,
-              bucket_ctx);
+              bucket_ctx, plan);
         }
       }
     }
     for (int ip = static_cast<int>(cfg->core_end);
          ip < static_cast<int>(cfg->n_phys); ++ip)
-      DLayer(ip, ip, nullptr, bucket_ctx);
+      DLayer<Adapted>(ip, ip, nullptr, bucket_ctx, plan);
     DMix(cur, DS(w->output_res_query), 1, d_mixf);
     kk::RmsNorm(ds, d_mixf, kEmbd, DS(w->output_norm), d_hn, kEmbd, kEmbd, nb,
                 cfg->rms_eps);
@@ -2233,10 +2437,11 @@ struct Engine::Impl {
     return true;
   }
 
-  void Decode(Session& ss, std::int32_t token, std::vector<float>* out) {
+  void Decode(Session& ss, std::int32_t token, std::vector<float>* out,
+              std::exception_ptr* failure = nullptr) {
     Session* sp = &ss;
     std::vector<float>* op = out;
-    DecodeN(&sp, &token, &op, 1);
+    DecodeN(&sp, &token, &op, 1, nullptr, nullptr, {}, nullptr, failure);
   }
 
   void LaunchLinearSample(std::span<const Engine::LinearSample> linear, int n) {
@@ -2275,6 +2480,17 @@ struct Engine::Impl {
           "ls out");
   }
 
+  // The traversal has consumed its token IDs. Reuse those words as the
+  // finite-logit sentinels and read them at the step's existing completion.
+  void CheckAdaptedRows(const ::gufo::hip::DeviceLoraPlan& plan, int rows,
+                        std::uint32_t* status) {
+    auto* ids = reinterpret_cast<std::uint32_t*>(d_step);
+    plan.check_logits(logits_d, ids, rows, cfg->n_vocab_text, ds);
+    Check(hipMemcpyAsync(status, ids, rows * sizeof(*ids),
+                         hipMemcpyDeviceToHost, ds),
+          "LoRA logit status");
+  }
+
   /// One decode step of `n` (<= kMaxB) distinct sessions, one token each, as
   /// one graph launch: the weights are read once for all tokens.
   void DecodeN(Session* const* sess, const std::int32_t* tokens,
@@ -2282,7 +2498,31 @@ struct Engine::Impl {
                std::int32_t* step_argmax = nullptr,
                const bool* pinned = nullptr,
                std::span<const Engine::LinearSample> linear = {},
-               std::int32_t* step_sampled = nullptr) {
+               std::int32_t* step_sampled = nullptr,
+               std::exception_ptr* failures = nullptr,
+               BatchSelection selection = BatchSelection::Validate) {
+    const bool adapted =
+        selection == BatchSelection::Adapted ||
+        (selection == BatchSelection::Validate && sess[0]->adapted());
+    const auto* plan = adapted ? sess[0]->lora_.get() : nullptr;
+    if (adapted && !FusesSteering(plan))
+      DecodeNImpl<true>(sess, tokens, outs, n, step_argmax, pinned, linear,
+                        step_sampled, failures);
+    else
+      DecodeNImpl<false>(sess, tokens, outs, n, step_argmax, pinned, linear,
+                         step_sampled, failures, plan);
+  }
+
+  /// With `steer` (a steering-only plan, FusesSteering), the stock step runs
+  /// with its steering fused into the ConvResid launches, captured under key
+  /// bit 30.
+  template<bool Adapted>
+  void DecodeNImpl(Session* const* sess, const std::int32_t* tokens,
+                   std::vector<float>* const* outs, int n,
+                   std::int32_t* step_argmax, const bool* pinned,
+                   std::span<const Engine::LinearSample> linear,
+                   std::int32_t* step_sampled, std::exception_ptr* failures,
+                   const ::gufo::hip::DeviceLoraPlan* steer = nullptr) {
     nb = n;
     int maxpos = 0;
     std::int32_t step[2 * kMaxB] = {};
@@ -2303,15 +2543,32 @@ struct Engine::Impl {
                            48 * sizeof(fs::SlotEntry), hipMemcpyDeviceToDevice,
                            ds),
             "slot table");
-    const int key = ctx * 128 + n + (decode_prefetch ? (1 << 29) : 0);
-    auto it = graphs.find(key);
-    if (it == graphs.end() && failed_graphs.count(key) == 0)
-      it = CaptureGraph(ctx, key);
-    if (it != graphs.end()) {
-      Check(hipGraphLaunch(it->second, ds), "graph launch");
+    const int key = ctx * 128 + n + (decode_prefetch ? (1 << 29) : 0) +
+                    (steer != nullptr ? kSteerGraphBit : 0);
+    std::uint32_t* const status = h_lora_status;
+    const bool checked = Adapted || steer != nullptr;
+    if constexpr (Adapted) {
+      auto* plan = sess[0]->lora_.get();
+      const ::gufo::hip::DeviceLoraPlan::Submission submission{*plan, ds};
+      BuildDecode<true>(ctx, plan);
+      CheckAdaptedRows(*plan, n, status);
     } else {
-      BuildDecode(ctx);  // capture was invalidated (see CaptureGraph): run this
-                         // step eagerly; a failed key is not retried
+      SteerGraphs(steer);
+      std::optional<::gufo::hip::DeviceLoraPlan::Submission> submission;
+      if (steer != nullptr)
+        submission.emplace(*steer, ds);
+      const SteerScope scope{this, steer};
+      auto it = graphs.find(key);
+      if (it == graphs.end() && failed_graphs.count(key) == 0)
+        it = CaptureGraph(ctx, key);
+      if (it != graphs.end()) {
+        Check(hipGraphLaunch(it->second, ds), "graph launch");
+      } else {
+        BuildDecode(ctx);  // capture was invalidated (see CaptureGraph): run
+                           // this step eagerly; a failed key is not retried
+      }
+      if (steer != nullptr)
+        CheckAdaptedRows(*steer, n, status);
     }
     const std::size_t V = cfg->n_vocab_text;
     for (int b = 0; b < n; ++b) {
@@ -2351,13 +2608,21 @@ struct Engine::Impl {
       dsp->InjectRows(ds, std::span<const Drafter::Rows>(rows, n));
     }
     Check(hipStreamSynchronize(ds), "decode sync");
+
     if (step_argmax != nullptr)
       std::memcpy(step_argmax, h_amax, static_cast<std::size_t>(n) * 4);
     if (!linear.empty() && step_sampled != nullptr)
       std::memcpy(step_sampled, h_ls_out, static_cast<std::size_t>(n) * 4);
+    // Advance every finite lane before a failed lane without a failure slot
+    // throws, so the outcome does not depend on lane order.
     for (int b = 0; b < n; ++b)
-      sess[b]->pos_ += 1;
+      if (!checked || status[b] != UINT32_MAX)
+        sess[b]->pos_ += 1;
     nb = 1;
+    if (checked)
+      for (int b = 0; b < n; ++b)
+        if (status[b] == UINT32_MAX)
+          ::gufo::hip::ReportNonfiniteLora(failures ? &failures[b] : nullptr);
   }
 
   /// One verification step: for each of `ng` distinct sessions, counts[g]
@@ -2370,7 +2635,28 @@ struct Engine::Impl {
                const std::int32_t* tokens, std::span<const float>* out,
                std::int32_t* argmax,
                std::span<const Engine::LinearSample> linear = {},
-               std::int32_t* sampled = nullptr) {
+               std::int32_t* sampled = nullptr,
+               std::exception_ptr* failures = nullptr,
+               BatchSelection selection = BatchSelection::Validate) {
+    const bool adapted =
+        selection == BatchSelection::Adapted ||
+        (selection == BatchSelection::Validate && sess[0]->adapted());
+    const auto* plan = adapted ? sess[0]->lora_.get() : nullptr;
+    if (adapted && !FusesSteering(plan))
+      VerifyNImpl<true>(sess, counts, ng, tokens, out, argmax, linear, sampled,
+                        failures);
+    else
+      VerifyNImpl<false>(sess, counts, ng, tokens, out, argmax, linear, sampled,
+                         failures, plan);
+  }
+
+  template<bool Adapted>
+  void VerifyNImpl(Session* const* sess, const int* counts, int ng,
+                   const std::int32_t* tokens, std::span<const float>* out,
+                   std::int32_t* argmax,
+                   std::span<const Engine::LinearSample> linear,
+                   std::int32_t* sampled, std::exception_ptr* failures,
+                   const ::gufo::hip::DeviceLoraPlan* steer = nullptr) {
     int n = 0;
     std::int32_t step[3 * kMaxB] = {};
     int maxpos = 0;
@@ -2408,18 +2694,35 @@ struct Engine::Impl {
     } off{&verify_mode, &verify_one_session};
     // Several sessions take the per-row attention kernel: their own graphs.
     const int key = ctx * 128 + n + (ng > 1 ? (1 << 28) : 0) +
-                    (decode_prefetch ? (1 << 29) : 0);
+                    (decode_prefetch ? (1 << 29) : 0) +
+                    (steer != nullptr ? kSteerGraphBit : 0);
     const int fkey = -key;  // failed verification captures
-    auto it = vgraphs.find(key);
-    if (it == vgraphs.end() && failed_graphs.count(fkey) == 0) {
-      it = CaptureGraph(ctx, key);
-      if (it == vgraphs.end())
-        failed_graphs.insert(fkey);
+    std::uint32_t* const status = h_lora_status;
+    const bool checked = Adapted || steer != nullptr;
+    std::optional<::gufo::hip::DeviceLoraPlan::Submission> submission;
+    if constexpr (Adapted) {
+      auto* plan = sess[0]->lora_.get();
+      submission.emplace(*plan, ds);
+      BuildDecode<true>(ctx, plan);
+      CheckAdaptedRows(*plan, n, status);
+    } else {
+      SteerGraphs(steer);
+      if (steer != nullptr)
+        submission.emplace(*steer, ds);
+      const SteerScope scope{this, steer};
+      auto it = vgraphs.find(key);
+      if (it == vgraphs.end() && failed_graphs.count(fkey) == 0) {
+        it = CaptureGraph(ctx, key);
+        if (it == vgraphs.end())
+          failed_graphs.insert(fkey);
+      }
+      if (it != vgraphs.end())
+        Check(hipGraphLaunch(it->second, ds), "graph launch");
+      else
+        BuildDecode(ctx);
+      if (steer != nullptr)
+        CheckAdaptedRows(*steer, n, status);
     }
-    if (it != vgraphs.end())
-      Check(hipGraphLaunch(it->second, ds), "graph launch");
-    else
-      BuildDecode(ctx);
     const std::size_t V = cfg->n_vocab_text;
     if (out != nullptr) {
       Check(
@@ -2437,6 +2740,21 @@ struct Engine::Impl {
     if (!linear.empty() && sampled != nullptr)
       LaunchLinearSample(linear, n);
     Check(hipStreamSynchronize(ds), "verify sync");
+    if (checked) {
+      // Drop every failed lane's rows before a lane without a failure slot
+      // throws, so none of them can commit.
+      bool failed[kMaxB] = {};
+      for (int lane = 0, row = 0; lane < ng; row += counts[lane++]) {
+        auto* end = status + row + counts[lane];
+        failed[lane] = std::find(status + row, end, UINT32_MAX) != end;
+        if (failed[lane])
+          sess[lane]->verify_rows_ = 0;
+      }
+      for (int lane = 0; lane < ng; ++lane)
+        if (failed[lane])
+          ::gufo::hip::ReportNonfiniteLora(failures ? &failures[lane]
+                                                    : nullptr);
+    }
     if (argmax != nullptr)
       std::memcpy(argmax, h_amax, static_cast<std::size_t>(n) * 4);
     if (!linear.empty() && sampled != nullptr)
@@ -2478,6 +2796,7 @@ struct Engine::Impl {
   }
 
   // ---- one ubatch ----
+  template<bool Adapted>
   void Ubatch(Session& ss, std::span<const std::int32_t> tok, int first_idx,
               bool last_ubatch, const LogitsSink& sink,
               YieldRun* yr = nullptr) {
@@ -2489,6 +2808,8 @@ struct Engine::Impl {
           "token copy");
     kk::EmbedRows(s, static_cast<int>(w->token_embd.type), D(w->token_embd),
                   kEmbd, tok_d, T, cur, kEmbd);
+    if constexpr (Adapted)
+      ss.lora_->AddEmbedding(kEmbeddingSite, tok_d, cur, T, s);
     kk::RmsNorm(s, cur, kEmbd, DF(w->token_embd_norm), cur, kEmbd, kEmbd, T,
                 cfg->rms_eps);
     for (const InputRows& r :
@@ -2508,7 +2829,7 @@ struct Engine::Impl {
     UploadDenseItems();
     int visit = 0;
     for (int ip = 0; ip < static_cast<int>(cfg->core_start); ++ip) {
-      Layer(ss, ip, ip, nullptr);
+      Layer<Adapted>(ss, ip, ip, nullptr);
       Tap(visit++, "l_out");
       MaybeYield(yr, true);
     }
@@ -2558,7 +2879,7 @@ struct Engine::Impl {
         const int b = (ip - static_cast<int>(cfg->core_start)) & 1;
         const bool more = ip + 1 < static_cast<int>(cfg->core_end);
         if (pass == 0) {
-          Layer(ss, ip, ip, nullptr);
+          Layer<Adapted>(ss, ip, ip, nullptr);
         } else {
           Check(hipStreamWaitEvent(s, ev_msg[b], 0), "msgs");
           // The other buffer was read by the previous layer, which is queued
@@ -2567,7 +2888,7 @@ struct Engine::Impl {
                            (pass - 1) * core_len +
                            (ip - static_cast<int>(cfg->core_start));
           msg_inv = T >= kMsgInvTokens ? minv[b] : nullptr;
-          Layer(ss, ip, slot, mbuf[b], [&] {
+          Layer<Adapted>(ss, ip, slot, mbuf[b], [&] {
             if (more)
               launch_msgs(ip + 1);
           });
@@ -2585,8 +2906,8 @@ struct Engine::Impl {
       need_last = dsp && draft_from < T ? draft_from : last_ubatch ? T - 1 : T;
     for (int ip = static_cast<int>(cfg->core_end);
          ip < static_cast<int>(cfg->n_phys); ++ip) {
-      Layer(ss, ip, ip, nullptr, {},
-            ip + 1 == static_cast<int>(cfg->n_phys) ? need_last : 0);
+      Layer<Adapted>(ss, ip, ip, nullptr, {},
+                     ip + 1 == static_cast<int>(cfg->n_phys) ? need_last : 0);
       Tap(visit++, "l_out");
       if (visit < 48)
         MaybeYield(yr,
@@ -2648,6 +2969,10 @@ struct Engine::Impl {
                            hipMemcpyDeviceToHost, s),
             "logits copy");
       Check(hipStreamSynchronize(s), "logits sync");
+      if constexpr (Adapted)
+        if (std::ranges::any_of(*host,
+                                [](float v) { return !std::isfinite(v); }))
+          ::gufo::hip::ReportNonfiniteLora(nullptr);
     };
     std::vector<float> host;
     if (sink) {
@@ -2712,6 +3037,18 @@ struct Engine::Impl {
 // ---------------------------------------------------------------------------------------------
 Session::~Session() = default;
 
+bool Session::SameSelection(const Session& other) const {
+  return active_lease_ == other.active_lease_ ||
+         ::gufo::hip::DeviceLoraPlan::Compatible(lora_.get(),
+                                                 other.lora_.get());
+}
+
+std::span<const std::uint8_t> Session::selection_identity() const {
+  if (!lora_)
+    return {};
+  return lora_->identity;
+}
+
 const std::vector<float>& Session::logits() const {
   if (logits_stale_) {
     // The step that left them synchronized its stream.
@@ -2761,6 +3098,66 @@ void Session::PrepareRestore(std::size_t rows) {
 }
 
 Engine::~Engine() = default;
+
+ext::TextLoraRegistration Engine::RegisterLora(const std::string& path) {
+  const auto& c = config();
+  std::vector<lora::TextSite> sites;
+  for (std::uint32_t block = 0; block < c.n_phys; ++block) {
+    const auto prefix = "blk." + std::to_string(block);
+    sites.push_back({prefix + ".attn_output.weight",
+                     static_cast<std::uint32_t>(AttentionSite(block)),
+                     lora::TextLayout::Dense,
+                     std::uint64_t{c.n_head} * c.head_dim, c.n_embd});
+    sites.push_back({prefix + ".ffn_down_exps.weight",
+                     static_cast<std::uint32_t>(ExpertSite(block)),
+                     lora::TextLayout::ExpertStack, c.n_ff_expert, c.n_embd,
+                     c.n_expert});
+  }
+  sites.push_back({"token_embd.weight", kEmbeddingSite,
+                   lora::TextLayout::Embedding, c.n_vocab, c.n_embd});
+  return ::gufo::hip::RegisterDeviceLora(
+      impl_->lora_model, path,
+      reader_->GetMetadataString("general.architecture").value_or(""), sites);
+}
+
+ext::TextLoraRegistration Engine::RegisterSteering(const std::string& path,
+                                                   ext::TextAdapterKind kind) {
+  const auto& c = config();
+  std::vector<::gufo::hip::SteeringLayerSites> layers;
+  for (std::uint32_t block = 0; block < c.n_phys; ++block) {
+    const auto attention = static_cast<std::uint32_t>(AttentionSite(block));
+    layers.push_back(
+        {{attention, static_cast<std::uint32_t>(ExpertSite(block))},
+         attention});
+  }
+  return ::gufo::hip::RegisterDeviceSteering(
+      impl_->lora_model, path,
+      reader_->GetMetadataString("general.architecture").value_or(""), c.n_embd,
+      layers, kind);
+}
+
+const ::gufo::hip::DeviceLoraModel& Engine::lora_model() const {
+  return impl_->lora_model;
+}
+
+bool Engine::InstallLora(
+    Session& session,
+    std::shared_ptr<const ext::TextLoraSelection> selection) const {
+  if (!selection && !session.lora_)
+    return false;
+  const bool changed = ::gufo::hip::DeviceLoraPlan::Install(
+      session.lora_, session.retired_lora_, impl_->lora_model,
+      kEmbeddingSite + 1, std::move(selection), session.lora_scratch_);
+  // Rows verified under the old selection must not commit under the new one.
+  if (changed)
+    session.verify_rows_ = 0;
+  // The alias identifies this batch selection while its owner counts leases.
+  if (session.lora_)
+    session.active_lease_ = {active_leases_, session.lora_->selection.get()};
+  else
+    session.active_lease_.reset();
+  return changed;
+}
 
 std::unique_ptr<Engine> Engine::Create(
     std::shared_ptr<const core::GgufReader> reader, std::uint32_t max_context,
@@ -2859,6 +3256,7 @@ Engine::StateLayout Engine::DeclareState() const {
         state.Fixed(static_cast<std::size_t>(kConvChannels) * 3 * 4);
   }
   layout.table = state.Fixed(48 * sizeof(fs::SlotEntry));
+  layout.lora_scratch = state.Fixed(::gufo::hip::kLoraScratchBytes);
   layout.logits =
       state.Fixed(static_cast<std::size_t>(weights_.config.n_vocab_text) * 4);
   if (impl_ != nullptr && impl_->dsp) {
@@ -2912,6 +3310,8 @@ std::unique_ptr<Session> Engine::NewSession() {
     host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 0};
   }
   s->tbl_ = state.data(layout.table);
+  s->lora_scratch_ = {state.data<float>(layout.lora_scratch),
+                      ::gufo::hip::kLoraScratchFloats};
   s->dlogits_ = state.data<float>(layout.logits);
   s->vocab_ = weights_.config.n_vocab_text;
   if (impl_->dsp) {
@@ -2939,6 +3339,7 @@ void Engine::Reset(Session& s) {
       Check(hipMemset(sl.conv, 0, kConvChannels * 3 * 4), "conv reset");
   }
   s.pos_ = 0;
+  s.verify_rows_ = 0;
   s.logits_.clear();
   s.logits_stale_ = false;
   s.draft_.valid = 0;
@@ -2960,12 +3361,20 @@ bool Engine::batch_capable() const {
 }
 
 void Engine::DecodeBatch(std::span<Session* const> sessions,
-                         std::span<const std::int32_t> tokens) {
+                         std::span<const std::int32_t> tokens,
+                         std::span<std::exception_ptr> failures,
+                         BatchSelection selection) {
+  if (!failures.empty() && failures.size() != sessions.size())
+    throw std::invalid_argument("inkling2: bad row outcome count");
   if (sessions.size() != tokens.size() || sessions.size() > kMaxDecodeBatch)
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
+  const bool check_selection = selection == BatchSelection::Validate &&
+                               sessions.size() > 1 && HasActiveLora();
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     Session& s = *sessions[i];
+    if (check_selection && !s.SameSelection(*sessions.front()))
+      throw std::invalid_argument("inkling2: mixed selections in decode batch");
     for (std::size_t j = 0; j < i; ++j)
       if (sessions[j] == &s)
         throw std::runtime_error("inkling2: duplicate session in decode batch");
@@ -2986,11 +3395,23 @@ void Engine::DecodeBatch(std::span<Session* const> sessions,
     for (std::size_t i = 0; i < sessions.size(); ++i)
       outs[i] = &sessions[i]->logits_;
     impl_->DecodeN(sessions.data(), tokens.data(), outs,
-                   static_cast<int>(sessions.size()));
+                   static_cast<int>(sessions.size()), nullptr, nullptr, {},
+                   nullptr, failures.empty() ? nullptr : failures.data(),
+                   selection);
     return;
   }
-  for (std::size_t i = 0; i < sessions.size(); ++i)
-    impl_->Decode(*sessions[i], tokens[i], &sessions[i]->logits_);
+  // Without failure slots, every finite lane still advances before the first
+  // nonfinite lane's failure is rethrown, as in the batched path.
+  std::exception_ptr first;
+  for (std::size_t i = 0; i < sessions.size(); ++i) {
+    std::exception_ptr lane;
+    impl_->Decode(*sessions[i], tokens[i], &sessions[i]->logits_,
+                  failures.empty() ? &lane : &failures[i]);
+    if (lane && !first)
+      first = lane;
+  }
+  if (first)
+    std::rethrow_exception(first);
 }
 
 void Engine::DecodeBatchRows(std::span<Session* const> sessions,
@@ -2998,15 +3419,23 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
                              std::span<const bool> host,
                              std::span<const float>* rows, std::int32_t* argmax,
                              std::span<const LinearSample> linear,
-                             std::int32_t* sampled) {
+                             std::int32_t* sampled,
+                             std::span<std::exception_ptr> failures,
+                             BatchSelection selection) {
+  if (!failures.empty() && failures.size() != sessions.size())
+    throw std::invalid_argument("inkling2: bad row outcome count");
   if (!batch_capable() || sessions.empty() ||
       sessions.size() != tokens.size() || host.size() != sessions.size() ||
       sessions.size() > kMaxDecodeBatch ||
       (!linear.empty() && linear.size() != sessions.size()))
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
+  const bool check_selection = selection == BatchSelection::Validate &&
+                               sessions.size() > 1 && HasActiveLora();
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     Session& s = *sessions[i];
+    if (check_selection && !s.SameSelection(*sessions.front()))
+      throw std::invalid_argument("inkling2: mixed selections in decode batch");
     for (std::size_t j = 0; j < i; ++j)
       if (sessions[j] == &s)
         throw std::runtime_error("inkling2: duplicate session in decode batch");
@@ -3028,7 +3457,7 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
     pinned[i] = host[i];
   impl_->DecodeN(sessions.data(), tokens.data(), outs,
                  static_cast<int>(sessions.size()), argmax, pinned, linear,
-                 sampled);
+                 sampled, failures.data(), selection);
   if (rows != nullptr)
     *rows = {impl_->h_rows, sessions.size() * weights_.config.n_vocab_text};
 }
@@ -3065,12 +3494,21 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
                          std::span<const std::int32_t> tokens,
                          std::span<const float>* logits, std::int32_t* argmax,
                          std::span<const LinearSample> linear,
-                         std::int32_t* sampled) {
+                         std::int32_t* sampled,
+                         std::span<std::exception_ptr> failures,
+                         BatchSelection selection) {
+  if (!failures.empty() && failures.size() != sessions.size())
+    throw std::invalid_argument("inkling2: bad row outcome count");
   const std::lock_guard lock(mutex_);
+  const bool check_selection = selection == BatchSelection::Validate &&
+                               sessions.size() > 1 && HasActiveLora();
   std::size_t total = 0;
   if (sessions.empty() || sessions.size() != counts.size())
     throw std::runtime_error("inkling2: bad verification batch");
   for (std::size_t g = 0; g < sessions.size(); ++g) {
+    if (check_selection && !sessions[g]->SameSelection(*sessions.front()))
+      throw std::invalid_argument(
+          "inkling2: mixed selections in verification batch");
     for (std::size_t h = 0; h < g; ++h)
       if (sessions[h] == sessions[g])
         throw std::runtime_error(
@@ -3079,7 +3517,7 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
       throw std::runtime_error("inkling2: bad verification width");
     total += counts[g];
   }
-  if (total != tokens.size() ||
+  if ((total > 1 && !batch_capable()) || total != tokens.size() ||
       total > (sessions.size() == 1 ? kMaxVerifyRows : kMaxBatchVerifyRows) ||
       (!linear.empty() && linear.size() != total))
     throw std::runtime_error("inkling2: bad verification width");
@@ -3099,7 +3537,8 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
     row0 += counts[g];
   }
   impl_->VerifyN(sessions.data(), cnt, static_cast<int>(sessions.size()),
-                 tokens.data(), logits, argmax, linear, sampled);
+                 tokens.data(), logits, argmax, linear, sampled,
+                 failures.data(), selection);
 }
 
 void Engine::ReadVerifyRows(std::size_t first, std::size_t count,
@@ -3498,8 +3937,15 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     impl_->draft_from = impl_->draft_ranges.empty()
                             ? static_cast<int>(n)
                             : impl_->draft_ranges.front().first;
-    impl_->Ubatch(s, tokens.subspan(done, n), static_cast<int>(done),
-                  done + n == tokens.size(), sink, yr);
+    if (s.lora_) {
+      const ::gufo::hip::DeviceLoraPlan::Submission submission{*s.lora_,
+                                                               impl_->s};
+      impl_->Ubatch<true>(s, tokens.subspan(done, n), static_cast<int>(done),
+                          done + n == tokens.size(), sink, yr);
+    } else {
+      impl_->Ubatch<false>(s, tokens.subspan(done, n), static_cast<int>(done),
+                           done + n == tokens.size(), sink, yr);
+    }
     impl_->ubatch_cps = nullptr;
     impl_->draft_from = 0;
     impl_->draft_ranges.clear();

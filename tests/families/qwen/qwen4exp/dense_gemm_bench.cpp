@@ -5,11 +5,14 @@
 // attention projection (13312 x 2560 with norms and RoPE), and the F16
 // router (513 x 2560) and recurrent gates (96 x 2560).
 // The `w8a8` mode instead sweeps the int8-activation route over Q8_0 weights
-// at the Qwen4-35B-A3B projection shapes, one batch width per line.
+// at the Qwen4-35B-A3B projection shapes, one batch width per line. The
+// `f16` mode times Qwen4-35B-A3B's fused SSM, plain and attention projections
+// over Q8_0 codes, F16 rows and their 12.25-bit copies (equal hashes for the
+// last two), and the BF16 PLE projections.
 //
 // The `head` mode times the Q6_K output head, dp4a against WMMA.
 //
-// dense_gemm_bench [tokens] [reps] [w8a8|dense|head]
+// dense_gemm_bench [tokens] [reps] [w8a8|dense|f16|head]
 //
 // Each line prints the median launch time, TFLOPS and an FNV-1a hash of the
 // output, so launch-order changes can be checked for identical results.
@@ -18,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +33,6 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
-#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 
@@ -89,6 +92,39 @@ std::vector<__half> Activations(std::size_t count, std::uint32_t seed) {
         static_cast<float>(static_cast<int>(Next(&seed) % 2001) - 1000) /
         1000.0F);
   return x;
+}
+
+/// BF16-valued weights as the F16 rows HalfProjection uploads (`c12` false)
+/// or as their 12.25-bit copy with its escape rows after it.
+void* HalfOrC12Weights(std::size_t rows, std::size_t k, std::uint32_t seed,
+                       bool c12) {
+  std::vector<std::uint16_t> bf(rows * k);
+  std::vector<std::uint16_t> half(rows * k);
+  for (std::size_t i = 0; i < bf.size(); ++i) {
+    // Roughly normal magnitudes over ~12 binades, some exact zeros.
+    const std::uint32_t r = Next(&seed);
+    const float v =
+        (r % 65521 == 0)
+            ? 0.0F
+            : std::ldexp(1.0F + static_cast<float>(r & 0x7f) / 128.0F,
+                         -static_cast<int>((r >> 8) % 12) - 4) *
+                  ((r >> 20) & 1 ? -1.0F : 1.0F);
+    bf[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16);
+    half[i] = std::bit_cast<std::uint16_t>(static_cast<_Float16>(
+        std::bit_cast<float>(static_cast<std::uint32_t>(bf[i]) << 16)));
+  }
+  if (!c12)
+    return Upload(half);
+  const std::size_t blocks = rows * k / 32;
+  std::vector<std::uint8_t> out(blocks * q::kC12BlockBytes);
+  std::vector<std::uint16_t> side;
+  if (!q::EncodeC12(bf.data(), half.data(), rows, k, out.data(), &side,
+                    blocks / 100 + 16))
+    throw std::runtime_error("EncodeC12");
+  out.resize(out.size() + side.size() * 2);
+  std::memcpy(out.data() + blocks * q::kC12BlockBytes, side.data(),
+              side.size() * 2);
+  return Upload(out);
 }
 
 std::vector<float> FloatActivations(std::size_t count, std::uint32_t seed) {
@@ -258,135 +294,6 @@ void RunDenseSweep(const std::vector<std::uint32_t>& batches, int reps) {
   CheckHip(hipFree(evict_dst), "hipFree");
 }
 
-/// The `decode` mode: Qwen4-35B-A3B's Q8_0 decode projections at 1-32
-/// batched rows (DenseBatch: one launch for up to 32 rows), cold, with each
-/// width's rows checked against the one-row projection's bytes.
-void RunDecodeSweep(int reps) {
-  struct Shape {
-    const char* name;
-    int m, k;
-  };
-  const Shape shapes[] = {{"ssm_in", 12288, 2048}, {"attn_in", 9216, 2048},
-                          {"ssm_out", 2048, 6144}, {"attn_out", 2048, 4096},
-                          {"hc_up", 8192, 256}};
-  constexpr std::size_t kEvict = 256u << 20;
-  void* evict_src = Zeros(kEvict);
-  void* evict_dst = Zeros(kEvict);
-  const auto evict = [&] {
-    CheckHip(hipMemcpyAsync(evict_dst, evict_src, kEvict,
-                            hipMemcpyDeviceToDevice, nullptr),
-             "evict");
-  };
-  constexpr int kMax = 32;
-  for (const auto& shape : shapes) {
-    const auto host = Q8Weights(shape.m, shape.k, 91U + shape.m);
-    auto* w = Upload(host);
-    auto* x = Upload(FloatActivations(std::size_t{kMax} * shape.k, 92U));
-    void* xq = Zeros(qwen4exp_mmq_q8_1_bytes(kMax, shape.k));
-    if (qwen4exp_mmq_quantize_q8_1(x, xq, kMax, shape.k, nullptr))
-      throw std::runtime_error("quantize");
-    const std::size_t out_bytes = std::size_t{kMax} * shape.m * 4;
-    auto* ref = static_cast<float*>(Zeros(out_bytes));
-    auto* y = static_cast<float*>(Zeros(out_bytes));
-    const auto* q8 = static_cast<const std::uint8_t*>(xq);
-    for (int r = 0; r < kMax; ++r)
-      if (qwen4exp_mmq_q8_0_dense_vec_preq(
-              w, nullptr, q8 + qwen4exp_mmq_q8_1_bytes(r, shape.k),
-              ref + std::size_t{r} * shape.m, shape.m, 1, shape.k, nullptr))
-        throw std::runtime_error("scalar projection");
-    CheckHip(hipDeviceSynchronize(), "ref");
-    const double gb = static_cast<double>(host.size()) / 1e9;
-    for (const int n : {1, 4, 8, 9, 12, 16, 17, 20, 24, 25, 28, 32}) {
-      const auto launch = [&] {
-        if (qwen4exp_mmq_q8_0_dense_vec_preq(w, nullptr, xq, y, shape.m, n,
-                                             shape.k, nullptr))
-          throw std::runtime_error("batched projection");
-      };
-      CheckHip(hipMemset(y, 0, out_bytes), "clear");
-      launch();
-      CheckHip(hipDeviceSynchronize(), "batched");
-      const std::size_t bytes = std::size_t{n} * shape.m * 4;
-      const bool same = Hash(y, bytes) == Hash(ref, bytes);
-      const double ms = ColdMedianMs(launch, evict, reps);
-      std::printf("%-8s m %5d k %4d rows %2d  %8.1f us  %6.1f GB/s  %s\n",
-                  shape.name, shape.m, shape.k, n, ms * 1e3, gb / ms * 1e3,
-                  same ? "same" : "DIFFERS");
-    }
-    for (void* p : {static_cast<void*>(w), static_cast<void*>(x), xq,
-                    static_cast<void*>(ref), static_cast<void*>(y)})
-      CheckHip(hipFree(p), "hipFree");
-  }
-  CheckHip(hipFree(evict_src), "hipFree");
-  CheckHip(hipFree(evict_dst), "hipFree");
-}
-
-/// The `sketch` mode: the C8 draft round's prefix head (98,304 Q4_K rows of
-/// K = 2048) for 1-8 greedy rows: the dense Q4_K kernel against the batched
-/// two-bit sketch with exact rescoring near each row's maximum, cold.
-void RunSketchSweep(int reps) {
-  constexpr std::uint32_t kRows = 98304, kCols = 2048, kBlocks = kCols / 32;
-  constexpr float kMargin = 10.0F;
-  std::uint32_t seed = 11U;
-  std::vector<std::uint8_t> q8(std::size_t{kRows} * kBlocks * 34);
-  for (std::size_t b = 0; b < std::size_t{kRows} * kBlocks; ++b) {
-    const __half d = __float2half(
-        1.0e-4F * static_cast<float>(1 + Next(&seed) % 100));
-    std::memcpy(&q8[b * 34], &d, 2);
-    for (int i = 0; i < 32; ++i)
-      q8[b * 34 + 2 + i] = static_cast<std::uint8_t>(
-          static_cast<std::int8_t>(static_cast<int>(Next(&seed) % 255) - 127));
-  }
-  auto* d_q8 = Upload(q8);
-  const std::size_t q4_bytes = std::size_t{kRows} * (kCols / 256) * 144;
-  const std::size_t groups = std::size_t{kRows} * kBlocks;
-  void* q4 = Zeros(q4_bytes + 4096);
-  void* codes = Zeros(groups * sizeof(q::DraftSketchGroup));
-  void* scales = Zeros(groups);
-  auto* row_scales = static_cast<float*>(Zeros(kRows * sizeof(float)));
-  auto* counters = static_cast<std::uint32_t*>(Zeros(16 * sizeof(std::uint32_t)));
-  q::QuantizeQ8_0ToQ4K(d_q8, q4, kRows, kCols, nullptr);
-  q::SketchQ4K(q4, codes, scales, row_scales, kRows, kCols, nullptr);
-  CheckHip(hipDeviceSynchronize(), "head prep");
-  CheckHip(hipFree(d_q8), "hipFree");
-  auto* x = Upload(FloatActivations(std::size_t{8} * kCols, 5U));
-  void* xq = Zeros(qwen4exp_mmq_q8_1_bytes(8, kCols));
-  if (qwen4exp_mmq_quantize_q8_1(x, xq, 8, kCols, nullptr) != 0)
-    throw std::runtime_error("head quantize");
-  auto* out = static_cast<float*>(Zeros(std::size_t{8} * kRows * 4));
-  constexpr std::size_t kEvict = 256u << 20;
-  void* evict_src = Zeros(kEvict);
-  void* evict_dst = Zeros(kEvict);
-  const auto evict = [&] {
-    CheckHip(hipMemcpyAsync(evict_dst, evict_src, kEvict,
-                            hipMemcpyDeviceToDevice, nullptr),
-             "evict");
-  };
-  for (int tokens = 1; tokens <= 8; ++tokens) {
-    const double dense = ColdMedianMs(
-        [&] {
-          if (qwen4exp_mmq_q4_K_dense_vec_preq(q4, xq, out, kRows, tokens,
-                                               kCols, nullptr) != 0)
-            throw std::runtime_error("head dense");
-        },
-        evict, reps);
-    const double sketch = ColdMedianMs(
-        [&] {
-          if (qwen4exp_mmq_q4_K_sketch_rows_preq(
-                  codes, scales, row_scales, q4, xq, out, kRows, counters,
-                  kRows, tokens, kCols, kMargin, nullptr) != 0)
-            throw std::runtime_error("head sketch");
-        },
-        evict, reps);
-    std::printf("head rows %d  dense %8.4f ms  sketch %8.4f ms\n", tokens,
-                dense, sketch);
-  }
-  for (void* p : {static_cast<void*>(q4), codes, scales,
-                  static_cast<void*>(row_scales), static_cast<void*>(counters),
-                  static_cast<void*>(x), xq, static_cast<void*>(out),
-                  evict_src, evict_dst})
-    CheckHip(hipFree(p), "hipFree");
-}
-
 /// The `small` mode: SmallGemm's decode-batch projections (router and GDN
 /// alpha/beta in F16, PLE key/value and indexer in BF16) at C8 verify widths.
 /// For each group width (token rows per column of the grouped launch) it
@@ -478,13 +385,45 @@ void RunSmallSweep(int reps) {
         }
       }
     }
-    for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
-                    static_cast<void*>(ref), static_cast<void*>(sess),
-                    static_cast<void*>(y)})
+    for (void* p :
+         {static_cast<void*>(w), static_cast<void*>(x), static_cast<void*>(ref),
+          static_cast<void*>(sess), static_cast<void*>(y)})
       CheckHip(hipFree(p), "hipFree");
   }
   CheckHip(hipFree(evict_src), "hipFree");
   CheckHip(hipFree(evict_dst), "hipFree");
+}
+
+/// SmallGemmC12 at decode widths for Q8_K_XL projection shapes (12.25-bit
+/// copies of BF16 rows): median time, bandwidth and an output hash. No
+/// eviction copy: the 12288-row copy (38 MB) already exceeds the last-level
+/// cache, and the copy's write-back would be timed with the launch.
+void RunC12Sweep(int reps) {
+  for (const std::uint32_t m : {12288U, 9216U, 2048U}) {
+    constexpr std::uint32_t k = 2048;
+    void* w = HalfOrC12Weights(m, k, 11U + m, true);
+    const q::C12Weights a{w,
+                          static_cast<std::uint8_t*>(w) +
+                              std::size_t{m} * k / 32 * q::kC12BlockBytes,
+                          false};
+    auto* x = Upload(FloatActivations(std::size_t{8} * k, 5U));
+    auto* y = static_cast<float*>(Zeros(std::size_t{8} * m * 4));
+    for (const std::uint32_t rows : {1U, 2U, 4U, 8U}) {
+      const auto launch = [&] {
+        if (!q::SmallGemmC12(a, x, y, rows, m, k, nullptr))
+          throw std::runtime_error("SmallGemmC12");
+      };
+      launch();
+      CheckHip(hipDeviceSynchronize(), "c12");
+      const double ms = ColdMedianMs(launch, [] {}, reps);
+      std::printf(
+          "c12 m %5u rows %u  %8.2f us  %6.1f GB/s  hash %016llx\n", m, rows,
+          ms * 1000.0, double(m) * k / 32 * q::kC12BlockBytes / (ms * 1e6),
+          static_cast<unsigned long long>(Hash(y, std::size_t{rows} * m * 4)));
+    }
+    for (void* p : {w, static_cast<void*>(x), static_cast<void*>(y)})
+      CheckHip(hipFree(p), "hipFree");
+  }
 }
 
 }  // namespace
@@ -539,6 +478,266 @@ void RunHeadSweep(int reps) {
     (void)hipFree(p);
 }
 
+// Qwen4-35B-A3B's routed gate/up of 2..8 decode rows (256 experts, top-8,
+// 2048 -> 512) per weight type; the bandwidth counts each distinct expert's
+// gate and up rows once. Token t keeps token 0's expert at a slot with
+// probability `share` percent, as verification rows of one request tend to.
+void RunMoeVecSweep(int reps, int share) {
+  constexpr int experts = 256, used = 8, rows = 512, k = 2048;
+  std::uint32_t seed = 77U;
+  for (const int type : {12, 13}) {
+    const std::size_t block = type == 12 ? 144 : 176;
+    const std::size_t bytes = std::size_t{experts} * rows * (k / 256) * block;
+    std::vector<std::uint8_t> w(bytes);
+    for (std::size_t i = 0; i < bytes; ++i)
+      w[i] = static_cast<std::uint8_t>(Next(&seed));
+    for (std::size_t b = 0; b < bytes / block; ++b) {
+      const __half d = __float2half(0.001F);
+      std::memcpy(w.data() + b * block, &d, 2);
+      std::memcpy(w.data() + b * block + 2, &d, 2);
+    }
+    // Eight layers' copies, rotated per launch, so no launch finds its
+    // experts in the 32 MiB MALL as one model layer would not.
+    constexpr int kLayers = 8;
+    std::vector<std::uint8_t*> gates, ups;
+    for (int l = 0; l < kLayers; ++l) {
+      gates.push_back(Upload(w));
+      ups.push_back(Upload(w));
+    }
+    int layer = 0;
+    std::vector<float> x(8 * k);
+    for (auto& v : x)
+      v = static_cast<float>(Next(&seed) % 2001) / 1000.0F - 1.0F;
+    auto* dx = Upload(x);
+    void* dq = Zeros(qwen4exp_mmq_q8_1_bytes(8, k));
+    if (qwen4exp_mmq_quantize_q8_1(dx, dq, 8, k, nullptr))
+      throw std::runtime_error("quantize");
+    auto* out = static_cast<float*>(Zeros(8 * used * rows * sizeof(float)));
+    auto* ids = static_cast<std::int32_t*>(Zeros(8 * used * 4));
+    for (int n = 2; n <= 8; ++n) {
+      double total = 0, unique = 0;
+      constexpr int kTrials = 8;
+      for (int trial = 0; trial < kTrials; ++trial) {
+        std::vector<std::int32_t> h(n * used);
+        for (int t = 0; t < n; ++t)
+          for (int j = 0; j < used; ++j) {
+            std::int32_t e;
+            do {
+              e = t > 0 && static_cast<int>(Next(&seed) % 100) < share
+                      ? h[j]
+                      : static_cast<std::int32_t>(Next(&seed) % experts);
+            } while (std::find(h.begin() + t * used, h.begin() + t * used + j,
+                               e) != h.begin() + t * used + j);
+            h[t * used + j] = e;
+          }
+        std::vector<std::int32_t> sorted = h;
+        std::sort(sorted.begin(), sorted.end());
+        unique += static_cast<double>(
+            std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+        CheckHip(hipMemcpy(ids, h.data(), h.size() * 4, hipMemcpyHostToDevice),
+                 "ids");
+        total += MedianMs(
+            [&] {
+              layer = (layer + 1) % kLayers;
+              if (qwen4exp_mmq_moe_gated_vec_preq(
+                      type, gates[layer], ups[layer], dq, ids, out, rows, k, n,
+                      experts, used, nullptr))
+                throw std::runtime_error("moe gated vec");
+            },
+            reps);
+      }
+      std::vector<float> host(std::size_t{8} * used * rows);
+      CheckHip(hipMemcpy(host.data(), out, host.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "download");
+      std::uint64_t hash = 1469598103934665603ULL;
+      for (std::size_t i = 0; i < static_cast<std::size_t>(n) * used * rows;
+           ++i) {
+        std::uint32_t b;
+        std::memcpy(&b, &host[i], 4);
+        hash = (hash ^ b) * 1099511628211ULL;
+      }
+      const double ms = total / kTrials, distinct = unique / kTrials;
+      const double moved = distinct * 2.0 * rows * (k / 256) * block;
+      std::printf(
+          "moe gated type %d rows %d  distinct %5.1f  %7.1f us  "
+          "(%.0f GB/s)  hash %016llx\n",
+          type, n, distinct, ms * 1e3, moved / ms / 1e6,
+          static_cast<unsigned long long>(hash));
+    }
+    for (int l = 0; l < kLayers; ++l) {
+      (void)hipFree(gates[l]);
+      (void)hipFree(ups[l]);
+    }
+    for (void* p : {static_cast<void*>(dx), dq, static_cast<void*>(out),
+                    static_cast<void*>(ids)})
+      (void)hipFree(p);
+  }
+}
+
+// The MTP draft head's two-bit sketch route (98304 x 2048, Q4_K rescore):
+// time per launch over four weight copies, the sketch bytes' bandwidth and
+// an FNV-1a hash of the logits.
+void RunSketchSweep(int reps) {
+  constexpr int rows = 98304, k = 2048, groups = k / 32, kCopies = 4;
+  std::uint32_t seed = 91U;
+  std::vector<std::uint8_t> codes(std::size_t{rows} * groups * 8);
+  for (auto& c : codes)
+    c = static_cast<std::uint8_t>(Next(&seed));
+  std::vector<std::uint8_t> scales(std::size_t{rows} * groups);
+  for (auto& c : scales)
+    c = static_cast<std::uint8_t>(Next(&seed) % 64);
+  std::vector<float> row_scales(rows);
+  for (auto& v : row_scales)
+    v = 0.01F + static_cast<float>(Next(&seed) % 100) * 1e-4F;
+  std::vector<std::uint8_t> w(std::size_t{rows} * (k / 256) * 144);
+  for (std::size_t i = 0; i < w.size(); ++i)
+    w[i] = static_cast<std::uint8_t>(Next(&seed));
+  for (std::size_t b = 0; b < w.size() / 144; ++b) {
+    const __half d = __float2half(0.001F);
+    std::memcpy(w.data() + b * 144, &d, 2);
+    std::memcpy(w.data() + b * 144 + 2, &d, 2);
+  }
+  std::vector<void*> dc, ds, dr, dw;
+  for (int c = 0; c < kCopies; ++c) {
+    dc.push_back(Upload(codes));
+    ds.push_back(Upload(scales));
+    dr.push_back(Upload(row_scales));
+    dw.push_back(Upload(w));
+  }
+  std::vector<float> x(k);
+  for (auto& v : x)
+    v = static_cast<float>(Next(&seed) % 2001) / 1000.0F - 1.0F;
+  auto* dx = Upload(x);
+  void* dq = Zeros(qwen4exp_mmq_q8_1_bytes(1, k));
+  if (qwen4exp_mmq_quantize_q8_1(dx, dq, 1, k, nullptr))
+    throw std::runtime_error("quantize");
+  auto* out = static_cast<float*>(Zeros(rows * sizeof(float)));
+  auto* counters = static_cast<std::uint32_t*>(Zeros(64));
+  int copy = 0;
+  const double ms = MedianMs(
+      [&] {
+        copy = (copy + 1) % kCopies;
+        if (qwen4exp_mmq_q4_K_sketch_vec_preq(
+                dc[copy], ds[copy], static_cast<const float*>(dr[copy]),
+                dw[copy], dq, out, counters, rows, k, 0.5F, nullptr))
+          throw std::runtime_error("sketch");
+      },
+      reps);
+  std::vector<float> host(rows);
+  CheckHip(
+      hipMemcpy(host.data(), out, rows * sizeof(float), hipMemcpyDeviceToHost),
+      "download");
+  std::uint64_t hash = 1469598103934665603ULL;
+  for (const float v : host) {
+    std::uint32_t b;
+    std::memcpy(&b, &v, 4);
+    hash = (hash ^ b) * 1099511628211ULL;
+  }
+  const double bytes =
+      static_cast<double>(codes.size() + scales.size() + row_scales.size() * 4);
+  std::printf("sketch rows %d  %7.1f us  (%.0f GB/s sketch)  hash %016llx\n",
+              rows, ms * 1e3, bytes / ms / 1e6,
+              static_cast<unsigned long long>(hash));
+}
+
+// Qwen4-35B-A3B's Q8_0 decode projections at 9..32 rows (the integer
+// matrix tiles of multi-session verification), weights evicted per launch.
+void RunQ8DecodeSweep(int reps) {
+  struct Shape {
+    const char* name;
+    std::size_t m;
+    std::size_t k;
+  };
+  const Shape shapes[] = {{"outproj", 2048, 4096}, {"attnout", 2048, 6144},
+                          {"shexp_dn", 2048, 512}, {"shexp_gu", 512, 2048},
+                          {"attn_in", 9216, 2048}, {"ssm_in", 12288, 2048}};
+  // Weight copies rotate past the 32 MiB MALL: each launch reads a copy the
+  // previous launches evicted, by reads only (no dirty lines to write back).
+  for (const Shape& s : shapes) {
+    const std::size_t bytes = s.m * s.k / 32 * 34;
+    const int copies =
+        static_cast<int>(std::max<std::size_t>(4, (160u << 20) / bytes + 1));
+    std::vector<void*> w(copies);
+    for (int c = 0; c < copies; ++c)
+      w[c] = Upload(Q8Weights(s.m, s.k, 71U));
+    for (const int n : {1, 8, 9, 12, 16, 20, 24, 32}) {
+      auto* x = Upload(FloatActivations(std::size_t{32} * s.k, 72U));
+      void* q8 = Zeros(qwen4exp_mmq_q8_1_bytes(32, static_cast<int>(s.k)));
+      if (qwen4exp_mmq_quantize_q8_1(x, q8, 32, static_cast<int>(s.k), nullptr))
+        throw std::runtime_error("quantize");
+      auto* y =
+          static_cast<float*>(Zeros(std::size_t{32} * s.m * sizeof(float)));
+      int next = 0;
+      const auto gemv = [&] {
+        if (qwen4exp_mmq_q8_0_dense_vec_preq(w[next], nullptr, q8, y,
+                                             static_cast<int>(s.m), n,
+                                             static_cast<int>(s.k), nullptr))
+          throw std::runtime_error("q8 decode");
+        next = (next + 1) % copies;
+      };
+      for (int i = 0; i < copies; ++i)
+        gemv();
+      const double ms = ColdMedianMs(gemv, [] {}, reps * copies);
+      std::printf(
+          "%-8s rows %2d  m %5zu  k %5zu  rotating %7.1f us  (%.0f GB/s)  "
+          "hash %016llx\n",
+          s.name, n, s.m, s.k, ms * 1e3, bytes / ms / 1e6,
+          static_cast<unsigned long long>(Hash(
+              y,
+              std::size_t{static_cast<std::size_t>(n)} * s.m * sizeof(float))));
+      CheckHip(hipFree(x), "hipFree");
+      CheckHip(hipFree(q8), "hipFree");
+      CheckHip(hipFree(y), "hipFree");
+    }
+    for (void* p : w)
+      CheckHip(hipFree(p), "hipFree");
+  }
+}
+
+/// The cache-invariant Q8_0 projections over many rows (MTP prompt
+/// catch-up) and multi-session verify widths: warm medians and output hashes.
+void RunQ8WideSweep(int reps) {
+  struct Shape {
+    const char* name;
+    std::size_t m;
+    std::size_t k;
+    int n;
+  };
+  const Shape shapes[] = {
+      {"fc_emb", 2048, 2048, 7168}, {"fc_hid", 2048, 2048, 28768},
+      {"hc_up", 8192, 256, 7168},   {"kv", 1024, 2048, 7168},
+      {"ssm_in", 12288, 2048, 40},  {"ssm_in", 12288, 2048, 48},
+      {"outproj", 2048, 4096, 64}};
+  for (const Shape& s : shapes) {
+    auto* w = Upload(Q8Weights(s.m, s.k, 71U));
+    auto* x =
+        Upload(FloatActivations(static_cast<std::size_t>(s.n) * s.k, 72U));
+    void* q8 = Zeros(qwen4exp_mmq_q8_1_bytes(s.n, static_cast<int>(s.k)));
+    if (qwen4exp_mmq_quantize_q8_1(x, q8, s.n, static_cast<int>(s.k), nullptr))
+      throw std::runtime_error("quantize");
+    auto* y = static_cast<float*>(
+        Zeros(static_cast<std::size_t>(s.n) * s.m * sizeof(float)));
+    const double ms = MedianMs(
+        [&] {
+          if (qwen4exp_mmq_q8_0_dense_vec_preq(w, nullptr, q8, y,
+                                               static_cast<int>(s.m), s.n,
+                                               static_cast<int>(s.k), nullptr))
+            throw std::runtime_error("q8 wide");
+        },
+        reps);
+    std::printf(
+        "%-8s n %5d  m %5zu  k %5zu  %9.1f us  %6.2f TOPS  hash %016llx\n",
+        s.name, s.n, s.m, s.k, ms * 1e3, 2.0 * s.n * s.m * s.k / ms / 1e9,
+        static_cast<unsigned long long>(
+            Hash(y, static_cast<std::size_t>(s.n) * s.m * sizeof(float))));
+    CheckHip(hipFree(x), "hipFree");
+    CheckHip(hipFree(q8), "hipFree");
+    CheckHip(hipFree(y), "hipFree");
+    CheckHip(hipFree(w), "hipFree");
+  }
+}
+
 int main(int argc, char** argv) try {
   const std::uint32_t tokens = argc > 1 ? std::atoi(argv[1]) : 4096;
   const int reps = argc > 2 ? std::atoi(argv[2]) : 10;
@@ -546,24 +745,195 @@ int main(int argc, char** argv) try {
     RunW8A8Sweep({512, 1024, 2048, 4096, 8192, 16384}, reps);
     return 0;
   }
-  if (argc > 3 && std::string(argv[3]) == "head") {
-    RunHeadSweep(reps);
+  if (argc > 3 && std::string(argv[3]) == "q8wide") {
+    RunQ8WideSweep(reps);
+    return 0;
+  }
+  if (argc > 3 && std::string(argv[3]) == "q8dec") {
+    RunQ8DecodeSweep(reps);
     return 0;
   }
   if (argc > 3 && std::string(argv[3]) == "sketch") {
     RunSketchSweep(reps);
     return 0;
   }
+  if (argc > 3 && std::string(argv[3]) == "moevec") {
+    RunMoeVecSweep(reps, argc > 4 ? std::atoi(argv[4]) : 50);
+    return 0;
+  }
+  if (argc > 3 && std::string(argv[3]) == "head") {
+    RunHeadSweep(reps);
+    return 0;
+  }
+  if (argc > 3 && std::string(argv[3]) == "c12") {
+    RunC12Sweep(reps);
+    return 0;
+  }
   if (argc > 3 && std::string(argv[3]) == "small") {
     RunSmallSweep(reps);
     return 0;
   }
-  if (argc > 3 && std::string(argv[3]) == "decode") {
-    RunDecodeSweep(reps);
-    return 0;
-  }
   if (argc > 3 && std::string(argv[3]) == "dense") {
     RunDenseSweep({2048, 4096, 8192, 16384}, reps);
+    return 0;
+  }
+  if (argc > 3 && std::string(argv[3]) == "f16") {
+    // Qwen4-35B-A3B Q8_K_XL: BF16 projections uploaded as F16 rows.
+    const auto report = [&](const char* name, double ms, double flops,
+                            std::uint64_t hash) {
+      std::printf("%-6s tokens %u  %8.3f ms  %6.2f TFLOPS  hash %016llx\n",
+                  name, tokens, ms, flops / ms / 1e9,
+                  static_cast<unsigned long long>(hash));
+    };
+    const auto fmt_of = [](int f) {
+      return f == 0 ? q::DenseWeights::kQ8_0
+                    : (f == 1 ? q::DenseWeights::kF16 : q::DenseWeights::kC12);
+    };
+    for (int f16 = 0; f16 < 3; ++f16) {
+      const auto fmt = fmt_of(f16);
+      const std::uint32_t m = 12288, k = 2048, channels = 8192;
+      void* w = f16 ? HalfOrC12Weights(m, k, 21U, f16 == 2)
+                    : static_cast<void*>(Upload(Q8Weights(m, k, 21U)));
+      auto* x = Upload(Activations(std::size_t{tokens} * k, 22U));
+      std::vector<float> conv(channels * 4, 0.25F);
+      auto* conv_w = Upload(conv);
+      auto* history = static_cast<float*>(Zeros(std::size_t{3} * channels * 4));
+      auto* qkvz = static_cast<float*>(Zeros(std::size_t{tokens} * m * 4));
+      auto* convolved =
+          static_cast<float*>(Zeros(std::size_t{tokens} * channels * 4));
+      const double ms = MedianMs(
+          [&] {
+            if (!q::DenseF16SsmGemm(fmt, w, x, conv_w, history, qkvz, convolved,
+                                    tokens, m, k, channels, 4, nullptr))
+              throw std::runtime_error("DenseF16SsmGemm");
+          },
+          reps);
+      report(f16 == 2 ? "ssmC12"
+             : f16    ? "ssmF16"
+                      : "ssmQ8",
+             ms, 2.0 * tokens * m * k,
+             Hash(convolved, std::size_t{tokens} * channels * 4) ^
+                 Hash(qkvz, std::size_t{tokens} * m * 4));
+      // Plain GEMM over the same rows (no convolution).
+      const double ms2 = MedianMs(
+          [&] {
+            if (!q::DenseF16Gemm(fmt, w, x, qkvz, tokens, m, k, nullptr))
+              throw std::runtime_error("DenseF16Gemm");
+          },
+          reps);
+      report(f16 == 2 ? "plnC12"
+             : f16    ? "plnF16"
+                      : "plnQ8",
+             ms2, 2.0 * tokens * m * k,
+             Hash(qkvz, std::size_t{tokens} * m * 4));
+      // The SSM output projection [2048, 4096] and shared-expert down
+      // [2048, 512] over the same rows' storage.
+      for (const auto [om, ok] : {std::array<std::uint32_t, 2>{2048, 4096},
+                                  std::array<std::uint32_t, 2>{2048, 512}}) {
+        // A C12 copy is laid out for its own shape.
+        void* wo = f16 == 2 ? HalfOrC12Weights(om, ok, 22U, true) : w;
+        auto* xo = Upload(Activations(std::size_t{tokens} * ok, 24U));
+        const double ms3 = MedianMs(
+            [&] {
+              if (!q::DenseF16Gemm(fmt, wo, xo, qkvz, tokens, om, ok, nullptr))
+                throw std::runtime_error("DenseF16Gemm");
+            },
+            reps);
+        if (ok == 4096 && tokens >= 1024) {
+          // The same rows 32 halves apart, as the GDN output stores them.
+          const std::size_t stride = ok + 32;
+          auto* padded = static_cast<__half*>(
+              Zeros(std::size_t{tokens} * stride * sizeof(__half)));
+          CheckHip(hipMemcpy2D(padded, stride * sizeof(__half), xo,
+                               ok * sizeof(__half), ok * sizeof(__half), tokens,
+                               hipMemcpyDeviceToDevice),
+                   "padded activation");
+          const double msp = MedianMs(
+              [&] {
+                if (!q::DenseF16Gemm(fmt, wo, padded, qkvz, tokens, om, ok,
+                                     nullptr, stride))
+                  throw std::runtime_error("strided DenseF16Gemm");
+              },
+              reps);
+          report(f16 == 2 ? "outC12p"
+                 : f16    ? "outF16p"
+                          : "outQ8p",
+                 msp, 2.0 * tokens * om * ok,
+                 Hash(qkvz, std::size_t{tokens} * om * 4));
+          CheckHip(hipFree(padded), "hipFree");
+        }
+        if (wo != w)
+          CheckHip(hipFree(wo), "hipFree");
+        report(ok == 4096 ? (f16 == 2 ? "outC12"
+                             : f16    ? "outF16"
+                                      : "outQ8")
+               : f16 == 2 ? "dwnC12"
+               : f16      ? "dwnF16"
+                          : "dwnQ8",
+               ms3, 2.0 * tokens * om * ok,
+               Hash(qkvz, std::size_t{tokens} * om * 4));
+        CheckHip(hipFree(xo), "hipFree");
+      }
+      for (void* p : {w, static_cast<void*>(x), static_cast<void*>(conv_w),
+                      static_cast<void*>(history), static_cast<void*>(qkvz),
+                      static_cast<void*>(convolved)})
+        CheckHip(hipFree(p), "hipFree");
+    }
+    // BF16 PLE key [8192, 2048] and value [2048, 2048] rows.
+    for (const std::uint32_t m : {8192U, 2048U}) {
+      constexpr std::uint32_t k = 2048;
+      auto* w = Upload(Activations(std::size_t{m} * k, 41U));
+      auto* x = Upload(Activations(std::size_t{tokens} * k, 42U));
+      auto* y = static_cast<float*>(Zeros(std::size_t{tokens} * m * 4));
+      const double ms = MedianMs(
+          [&] {
+            if (!q::DenseBf16Gemm(w, x, y, tokens, m, k, nullptr))
+              throw std::runtime_error("DenseBf16Gemm");
+          },
+          reps);
+      report(m == 8192 ? "pleK" : "pleV", ms, 2.0 * tokens * m * k,
+             Hash(y, std::size_t{tokens} * m * 4));
+      for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
+                      static_cast<void*>(y)})
+        CheckHip(hipFree(p), "hipFree");
+    }
+    for (int f16 = 0; f16 < 3; ++f16) {
+      const auto fmt = fmt_of(f16);
+      constexpr std::uint32_t heads = 16, kv_heads = 2;
+      constexpr std::uint32_t m = 2 * (heads + kv_heads) * 256, k = 2048;
+      void* w = f16 ? HalfOrC12Weights(m, k, 31U, f16 == 2)
+                    : static_cast<void*>(Upload(Q8Weights(m, k, 31U)));
+      auto* x = Upload(Activations(std::size_t{tokens} * k, 32U));
+      std::vector<float> gamma(256, 1.0F);
+      auto* q_gamma = Upload(gamma);
+      auto* k_gamma = Upload(gamma);
+      auto* position = Upload(std::vector<std::uint32_t>{0U});
+      const std::size_t q_bytes = std::size_t{tokens} * heads * 256 * 4;
+      const std::size_t kv_bytes = std::size_t{tokens} * kv_heads * 256 * 2;
+      auto* query = static_cast<float*>(Zeros(q_bytes));
+      auto* gate = static_cast<float*>(Zeros(q_bytes));
+      auto* keys = static_cast<__half*>(Zeros(kv_bytes));
+      auto* values = static_cast<__half*>(Zeros(kv_bytes));
+      const double ms = MedianMs(
+          [&] {
+            if (!q::AttentionF16Gemm(fmt, w, x, q_gamma, k_gamma, query, gate,
+                                     keys, values, tokens, position, 1.0e7F,
+                                     1.0e-6F, heads, k, nullptr))
+              throw std::runtime_error("AttentionF16Gemm");
+          },
+          reps);
+      report(f16 == 2 ? "attC12"
+             : f16    ? "attF16"
+                      : "attQ8",
+             ms, 2.0 * tokens * m * k,
+             Hash(query, q_bytes) ^ Hash(gate, q_bytes) ^ Hash(keys, kv_bytes) ^
+                 Hash(values, kv_bytes));
+      for (void* p : {w, static_cast<void*>(x), static_cast<void*>(q_gamma),
+                      static_cast<void*>(k_gamma), static_cast<void*>(position),
+                      static_cast<void*>(query), static_cast<void*>(gate),
+                      static_cast<void*>(keys), static_cast<void*>(values)})
+        CheckHip(hipFree(p), "hipFree");
+    }
     return 0;
   }
   const auto report = [&](const char* name, double ms, double flops,
@@ -635,8 +1005,11 @@ int main(int argc, char** argv) try {
   }
 
   // F16 router and recurrent gates (unquantized weights).
-  for (const std::size_t m : {std::size_t{513}, std::size_t{96}}) {
-    constexpr std::size_t k = 2560;
+  // Flash-Next (k = 2560) and Qwen4-35B-A3B (k = 2048) shapes.
+  for (const auto [m, k] : {std::array<std::size_t, 2>{513, 2560},
+                            std::array<std::size_t, 2>{96, 2560},
+                            std::array<std::size_t, 2>{257, 2048},
+                            std::array<std::size_t, 2>{64, 2048}}) {
     auto* w = Upload(Activations(m * k, 51U));
     auto* x = Upload(Activations(tokens * k, 52U));
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
@@ -646,18 +1019,21 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("UnquantizedF16Gemm");
         },
         reps);
-    report(m == 513 ? "route" : "gates", ms, 2.0 * tokens * m * k,
-           Hash(y, tokens * m * sizeof(float)));
+    report(m == 513   ? "route"
+           : m == 96  ? "gates"
+           : m == 257 ? "route4"
+                      : "gates4",
+           ms, 2.0 * tokens * m * k, Hash(y, tokens * m * sizeof(float)));
     CheckHip(hipFree(w), "hipFree");
     CheckHip(hipFree(x), "hipFree");
     CheckHip(hipFree(y), "hipFree");
   }
 
-  // HC up projection fused with the stream mixer: [tokens][320] gates over
-  // four 2560-wide F16 streams into F16 and tiled Q8 mixer rows.
-  {
-    constexpr std::uint32_t hidden = 2560;
-    constexpr std::uint32_t rank = 320;
+  // HC up projection fused with the stream mixer: [tokens][rank] gates over
+  // four hidden-wide F16 streams into F16 and tiled Q8 mixer rows; Flash-Next
+  // (2560, rank 320), then Qwen4-35B-A3B (2048, rank 256) as `hcmix4`.
+  for (const auto [hidden, rank] : {std::array<std::uint32_t, 2>{2560, 320},
+                                    std::array<std::uint32_t, 2>{2048, 256}}) {
     auto* w = Upload(Q8Weights(4 * hidden, rank, 51U));
     auto* low = Upload(Activations(std::size_t{tokens} * rank, 52U));
     auto* xn = Upload(Activations(std::size_t{tokens} * 4 * hidden, 53U));
@@ -673,7 +1049,8 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("HcMixF16Gemm");
         },
         reps);
-    report("hcmix", ms, 2.0 * tokens * 4 * hidden * rank,
+    report(hidden == 2560 ? "hcmix" : "hcmix4", ms,
+           2.0 * tokens * 4 * hidden * rank,
            Hash(mixed, std::size_t{tokens} * hidden * sizeof(__half)) ^
                Hash(mixed_q8, q8_bytes));
     for (void* p :

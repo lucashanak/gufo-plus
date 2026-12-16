@@ -58,7 +58,7 @@ struct QwenToolSyntax {
 /// whether it is a string or JSON.
 struct QwenToolCallParameter {
   std::string name;    ///< Spelled between "<parameter=" and ">".
-  std::string value;   ///< Canonical framing newlines removed; all else kept.
+  std::string value;   ///< Framing newlines removed (none when verbatim).
   bool framed{false};  ///< The opening newline frame was present.
   /// Bytes of the scanned text consumed through this parameter. Recovery
   /// resumes here when the API surface rejects this parameter.
@@ -98,9 +98,13 @@ struct QwenToolCallScan {
 /// argument coercion and OpenAI shaping stay with the API surface. `text`
 /// runs to the end of the reply, or to its current end when `partial`: a
 /// framed value ends only at a closer followed by another parameter, or the
-/// call's closing tags and another call or the end of the reply.
+/// call's closing tags and another call or the end of the reply. With
+/// `verbatim_values`, for a model whose values carry no framing newlines
+/// (`<parameter=k>VALUE</parameter>`, as MiMo writes them), every value runs to
+/// the first "</parameter>" and keeps all its bytes.
 [[nodiscard]] QwenToolCallScan ScanQwenToolCall(std::string_view text,
-                                                bool partial = false);
+                                                bool partial = false,
+                                                bool verbatim_values = false);
 
 enum class QwenReasoningEffort : std::uint8_t {
   kLow,

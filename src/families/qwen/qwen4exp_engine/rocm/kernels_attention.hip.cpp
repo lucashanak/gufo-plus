@@ -334,12 +334,9 @@ __global__ void RerotateKeysKernel(
 }
 
 // Keep indexer queries in F32: narrowing them before ranking can swap blocks
-// at the selection boundary. Decode and verification rows: a thread scores
-// one key, reusing it across all four heads, in the original wave32 F32
-// accumulation and reduction tree, so a verified row scores as its decode
-// row does. Prefill passes use the tiled WMMA scorer below (Loom's QSA
-// scorer structure) with split F16 queries; it keeps about 22 query bits
-// and gives every chunk width the same scores.
+// at the selection boundary. A thread scores one key, reusing it across all
+// four heads. Preserve the original wave32 F32 accumulation and reduction
+// tree: even tiny changes can exchange blocks at the top-k boundary.
 constexpr std::uint32_t kSelectHeads = 4;
 
 constexpr std::uint32_t kSelectDim = 128;
@@ -355,23 +352,13 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
   return cvt.f;
 }
 
-template<bool kRows = false>
-__global__ void SelectScoreKernel(
-    const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
-    const std::uint32_t* start_pos, std::uint32_t first_token,
-    std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks,
-    [[maybe_unused]] AttentionBatchTable table = {}) {
+/// SelectScoreKernel's score of key block `b` for one query row (kSelectHeads
+/// x kSelectDim F32 values). SelectMarkKernel<.., true> rescores boundary
+/// blocks with the same function, so both produce bitwise the same sums.
+__device__ __forceinline__ float SelectScoreBlock(const float* row_query,
+                                                  const __half* blocks,
+                                                  std::uint32_t b) {
 #pragma clang fp reassociate(off)
-  const auto t0 = blockIdx.x;
-  if constexpr (kRows)
-    blocks = table.sessions[table.rows[t0].session].blocks;
-  const auto complete =
-      (BatchPosition<kRows>(table, start_pos, t0) + first_token + 1) / ratio;
-  const auto b = blockIdx.y * blockDim.x + threadIdx.x;
-  // The position comes from the device, the row size from the host: a block
-  // past max_blocks has no score slot in this row.
-  if (t0 >= n_tokens || complete <= budget || b >= complete || b >= max_blocks)
-    return;
   // Load both stored halves together. Unpacking preserves their exact F32
   // values while avoiding a separate narrow memory load for each component.
   std::uint32_t key[kSelectDim / 2];
@@ -390,7 +377,7 @@ __global__ void SelectScoreKernel(
 #endif
   for (unsigned h = 0; h < kSelectHeads; ++h) {
     __builtin_amdgcn_sched_barrier(0);
-    const auto* query = q + (std::size_t{t0} * kSelectHeads + h) * kSelectDim;
+    const auto* query = row_query + std::size_t{h} * kSelectDim;
     float partial[32];
 #pragma unroll
     for (unsigned lane = 0; lane < 32; ++lane) {
@@ -416,139 +403,353 @@ __global__ void SelectScoreKernel(
     }
     total += fmaxf(partial[0], 0.0F);
   }
-  scores[std::size_t{t0} * max_blocks + b] = total;
-}
-
-constexpr float kSelectLoScale = 2048.0F;
-constexpr std::uint32_t kSelectSteps = kSelectDim / 16;
-
-// One query head row of A: F16 high parts and low parts scaled by 2^11.
-__device__ __forceinline__ void SplitSelectQuery(const float* row, bool live,
-                                                 v16h (&hi)[kSelectSteps],
-                                                 v16h (&lo)[kSelectSteps]) {
-#pragma unroll
-  for (std::uint32_t ks = 0; ks < kSelectSteps; ++ks) {
-#pragma unroll
-    for (std::uint32_t v = 0; v < 4; ++v) {
-      const float4 f =
-          live ? reinterpret_cast<const float4*>(row + (ks * 16))[v]
-               : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-      const float x[4] = {f.x, f.y, f.z, f.w};
-#pragma unroll
-      for (std::uint32_t e = 0; e < 4; ++e) {
-        const auto high = static_cast<_Float16>(x[e]);
-        hi[ks][(v * 4) + e] = high;
-        lo[ks][(v * 4) + e] = static_cast<_Float16>(
-            (x[e] - static_cast<float>(high)) * kSelectLoScale);
-      }
-    }
-  }
-}
-
-// A rows are (head h, query qi) at row 4h + qi, so a lane of half `half`
-// holds the four heads of queries half and half + 2 in accumulator slots
-// 2h + j. The head sum keeps SelectScoreKernel's order.
-__device__ __forceinline__ float SelectHeadSum(const v8f& hi, const v8f& lo,
-                                               std::uint32_t j) {
-  float total = 0.0F;
-#pragma unroll
-  for (std::uint32_t h = 0; h < kSelectHeads; ++h)
-    total += fmaxf(fmaf(lo[(2 * h) + j], 1.0F / kSelectLoScale, hi[(2 * h) + j]),
-                   0.0F);
   return total;
 }
 
-__device__ __forceinline__ void SelectWmma(const v16h (&hi)[kSelectSteps],
-                                           const v16h (&lo)[kSelectSteps],
-                                           const __half* key, v8f& acc_hi,
-                                           v8f& acc_lo) {
-#pragma unroll
-  for (std::uint32_t ks = 0; ks < kSelectSteps; ++ks) {
-    const v16h b = LoadFrag(key + (ks * 16));
-    acc_hi = Wmma(hi[ks], b, acc_hi);
-    acc_lo = Wmma(lo[ks], b, acc_lo);
+/// Block scores for decode and verification rows (kRows: the rows of a
+/// multi-session batch), with a fixed number of workgroups per row (grid.y)
+/// striding over the blocks: a graph sized for the whole context would
+/// otherwise launch a wave per 32 of its max_blocks in every row, nearly all
+/// of them empty at ordinary depths. Each score is SelectScoreBlock's. The
+/// pointers are restrict: the score stores cannot clobber the queries, which
+/// stay scalar loads inside the loop (otherwise every lane loads them).
+template<bool kRows = false>
+__global__ void SelectScoreKernel(
+    const float* __restrict__ q, const __half* __restrict__ blocks,
+    float* __restrict__ scores, const std::uint32_t* __restrict__ start_pos,
+    std::uint32_t first_token, std::uint32_t ratio, std::uint32_t budget,
+    std::uint32_t max_blocks, [[maybe_unused]] AttentionBatchTable table = {}) {
+  const auto t0 = blockIdx.x;
+  if constexpr (kRows)
+    blocks = table.sessions[table.rows[t0].session].blocks;
+  const std::uint32_t complete = min(
+      (BatchPosition<kRows>(table, start_pos, t0) + first_token + 1) / ratio,
+      max_blocks);
+  if (complete <= budget)
+    return;
+  const float* row_query = q + std::size_t{t0} * kSelectHeads * kSelectDim;
+  float* row_scores = scores + std::size_t{t0} * max_blocks;
+  for (std::uint32_t base = blockIdx.y * blockDim.x; base < complete;
+       base += gridDim.y * blockDim.x) {
+    const std::uint32_t b = base + threadIdx.x;
+    if (b < complete)
+      row_scores[b] = SelectScoreBlock(row_query, blocks, b);
   }
 }
 
-// Prefill passes: each F32 query is split into an F16 high part and a low
-// part scaled by 2^11; both products with the F16 keys are exact in F32. A
-// workgroup of 32 waves keeps 128 queries' fragments in registers (four per
-// wave) and streams 64-block key panels through LDS, reading each key once
-// per 128 queries instead of once per query (32 queries per 256 threads
-// read the key panels four times as often: 11-15 % slower at 43K-175K).
-constexpr std::uint32_t kTiledThreads = 1024;
+// Indexer scores on the matrix cores, for prompt passes (SelectBlocks picks it
+// above 8 rows; decode and draft verification keep SelectScoreKernel). A
+// workgroup takes 32 rows (8 waves x 16 query rows: 4 rows x 4 heads) and
+// sweeps up to kSelChunks x 128 key blocks staged through LDS. Queries enter as
+// one f16 product, accumulated in f32: within about 5e-3 (relative) of
+// SelectScoreKernel's F32 sums, not bit-identical (blocks at the top-k boundary
+// can swap). Each row's arithmetic is the same however rows are grouped into
+// launches. SelectMarkKernel<.., true> restores the exact selection: the last
+// row tile also records each key dimension's largest magnitude (F16 bits) in
+// key_max, which bounds every score's error (see kSelErrAcc).
+constexpr std::uint32_t kSelTok = 32;
+constexpr std::uint32_t kSelKeys = 128;
+constexpr std::uint32_t kSelKStride = kSelectDim + 8;
+constexpr std::uint32_t kSelChunks = 8;
 
-constexpr std::uint32_t kTiledQueries = 4 * (kTiledThreads / 32);
-constexpr std::uint32_t kTiledPanel = 64;
-constexpr std::uint32_t kTiledChunk = 256;
-constexpr std::uint32_t kTiledStride = kSelectDim + 8;
-
-__launch_bounds__(kTiledThreads) __global__ void SelectScoreTiledKernel(
-    const float* __restrict__ q, const __half* __restrict__ blocks,
-    float* __restrict__ scores, std::uint32_t n_tokens,
+__global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
+    const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
     const std::uint32_t* start_pos, std::uint32_t first_token,
-    std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks) {
-  __shared__ __attribute__((aligned(16))) __half
-      k_lds[kTiledPanel * kTiledStride];
-  const std::uint32_t q_base = blockIdx.x * kTiledQueries;
-  if (q_base >= n_tokens)
-    return;
-  const std::uint32_t pos0 = *start_pos + first_token;
-  const std::uint32_t last = min(n_tokens, q_base + kTiledQueries);
-  // The last query sees the most blocks; rows at or below the budget keep
-  // every block and need no score.
-  const std::uint32_t last_complete = (pos0 + last) / ratio;
-  const std::uint32_t b_begin = blockIdx.y * kTiledChunk;
-  const std::uint32_t b_end =
-      min(min(last_complete, max_blocks), b_begin + kTiledChunk);
-  if (last_complete <= budget || b_begin >= b_end)
-    return;
-  const std::uint32_t lane = threadIdx.x & 31u;
-  const std::uint32_t wave = threadIdx.x >> 5;
-  const std::uint32_t sub = lane & 15u;
-  const std::uint32_t half_id = lane >> 4;
-  const std::uint32_t wave_query = q_base + (wave * 4);
-  v16h hi[kSelectSteps], lo[kSelectSteps];
-  {
-    const std::uint32_t t = wave_query + (sub & 3u);
-    const bool live = t < n_tokens;
-    SplitSelectQuery(q + ((std::size_t{live ? t : 0} * kSelectHeads) +
-                          (sub >> 2)) *
-                             kSelectDim,
-                     live, hi, lo);
-  }
-  for (std::uint32_t p0 = b_begin; p0 < b_end; p0 += kTiledPanel) {
-    for (std::uint32_t i = threadIdx.x; i < kTiledPanel * (kSelectDim / 8);
-         i += kTiledThreads) {
-      const std::uint32_t r = i / (kSelectDim / 8);
-      const std::uint32_t c = i % (kSelectDim / 8);
-      const std::uint32_t b = p0 + r;
-      const uint4 v =
-          b < b_end ? reinterpret_cast<const uint4*>(
-                          blocks + (std::size_t{b} * kSelectDim))[c]
-                    : make_uint4(0, 0, 0, 0);
-      *reinterpret_cast<uint4*>(&k_lds[(r * kTiledStride) + (c * 8)]) = v;
-    }
-    SyncLds();
-    // Waves past the last query only stage keys (a short tail chunk).
-#pragma unroll 1
-    for (std::uint32_t kb = 0; wave_query < n_tokens && kb < kTiledPanel / 16;
-         ++kb) {
-      const std::uint32_t b = p0 + (kb * 16) + sub;
-      v8f acc_hi = {}, acc_lo = {};
-      SelectWmma(hi, lo, &k_lds[((kb * 16) + sub) * kTiledStride], acc_hi,
-                 acc_lo);
+    std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks,
+    std::uint32_t grid_blocks, std::uint32_t* key_max) {
+  __shared__ __attribute__((aligned(16))) __half k_lds[kSelKeys * kSelKStride];
+  __shared__ std::uint32_t dim_max[kSelectDim];
+  // The last row tile stages every key any row of this launch scores.
+  const bool track_max = blockIdx.x + 1 == gridDim.x;
+  if (track_max && threadIdx.x < kSelectDim)
+    dim_max[threadIdx.x] = 0;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t wave = tid >> 5U;
+  const std::uint32_t sub = lane & 15U;
+  const std::uint32_t half_id = lane >> 4U;
+  const std::uint32_t tok0 = blockIdx.x * kSelTok;
+  const std::uint32_t start = *start_pos + first_token;
+  // A fragment: lane sub holds query row sub = (token sub / 4, head sub % 4).
+  const std::uint32_t row_tok = tok0 + wave * 4U + sub / 4U;
+  const bool row_live = row_tok < n_tokens;
+  const float* q_row =
+      q + ((static_cast<std::size_t>(row_live ? row_tok : 0) * kSelectHeads) +
+           (sub % 4U)) *
+              kSelectDim;
+  v16h qh[kSelectDim / 16];
 #pragma unroll
-      for (std::uint32_t j = 0; j < 2; ++j) {
-        const std::uint32_t t = wave_query + half_id + (2 * j);
-        const std::uint32_t complete = (pos0 + t + 1) / ratio;
-        if (t < n_tokens && complete > budget && b < complete && b < b_end)
-          scores[(std::size_t{t} * max_blocks) + b] =
-              SelectHeadSum(acc_hi, acc_lo, j);
+  for (std::uint32_t ks = 0; ks < kSelectDim / 16; ++ks) {
+#pragma unroll
+    for (std::uint32_t j = 0; j < 16; j += 4) {
+      const float4 v =
+          row_live ? *reinterpret_cast<const float4*>(q_row + (ks * 16) + j)
+                   : float4{0, 0, 0, 0};
+      const float f[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (std::uint32_t u = 0; u < 4; ++u) {
+        qh[ks][j + u] = static_cast<_Float16>(f[u]);
       }
     }
-    SyncLds();
   }
+  const std::uint32_t last_tok = min(tok0 + kSelTok, n_tokens) - 1U;
+  const std::uint32_t limit =
+      min(min((start + last_tok + 1U) / ratio, max_blocks), grid_blocks);
+  const std::uint32_t key_base = blockIdx.y * kSelKeys * kSelChunks;
+  for (std::uint32_t c = 0; c < kSelChunks; ++c) {
+    const std::uint32_t k0 = key_base + (c * kSelKeys);
+    if (k0 >= limit)
+      break;  // uniform over the workgroup
+    __syncthreads();
+    for (std::uint32_t i = tid; i < kSelKeys * (kSelectDim / 8); i += 256) {
+      const std::uint32_t kb = i / (kSelectDim / 8);
+      const std::uint32_t part = i % (kSelectDim / 8);
+      uint4 v = {0, 0, 0, 0};
+      if (k0 + kb < limit)
+        v = reinterpret_cast<const uint4*>(
+            blocks + (static_cast<std::size_t>(k0 + kb) * kSelectDim))[part];
+      *reinterpret_cast<uint4*>(&k_lds[(kb * kSelKStride) + (part * 8)]) = v;
+      if (track_max) {
+        // F16 magnitude bits order like their values (NaN above infinity).
+        const std::uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (std::uint32_t j = 0; j < 4; ++j) {
+          atomicMax(&dim_max[(part * 8) + (2 * j)], w[j] & 0x7FFFU);
+          atomicMax(&dim_max[(part * 8) + (2 * j) + 1], (w[j] >> 16) & 0x7FFFU);
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (std::uint32_t ct = 0; ct < kSelKeys / 16; ++ct) {
+      v8f acc = {};
+      const __half* kr = k_lds + (((ct * 16) + sub) * kSelKStride);
+#pragma unroll
+      for (std::uint32_t ks = 0; ks < kSelectDim / 16; ++ks) {
+        const v16h kf = LoadFrag(kr + (ks * 16));
+        acc = Wmma(qh[ks], kf, acc);
+      }
+      // D fragment: acc[i] is row 2i + half_id, column sub. Token t holds
+      // rows 4t..4t+3 (its four heads): two in each half of the wave.
+      const std::uint32_t b = k0 + (ct * 16) + sub;
+#pragma unroll
+      for (std::uint32_t t = 0; t < 4; ++t) {
+        float part_sum =
+            fmaxf(acc[2 * t], 0.0F) + fmaxf(acc[(2 * t) + 1], 0.0F);
+        part_sum += __shfl_xor(part_sum, 16, 32);
+        const std::uint32_t tok = tok0 + (wave * 4U) + t;
+        if (half_id == 0 && tok < n_tokens) {
+          const std::uint32_t complete = (start + tok + 1U) / ratio;
+          if (complete > budget && b < complete && b < max_blocks)
+            scores[(static_cast<std::size_t>(tok) * max_blocks) + b] = part_sum;
+        }
+      }
+    }
+  }
+  if (track_max) {
+    __syncthreads();
+    if (threadIdx.x < kSelectDim)
+      atomicMax(&key_max[threadIdx.x], dim_max[threadIdx.x]);
+  }
+}
+
+// Error bound of SelectScoreWmmaKernel against SelectScoreKernel, per head:
+// |wmma - exact| <= sum_i (|q_i - f16(q_i)| + kSelErrAcc |q_i| + kSelErrAbs)
+// kmax_i, where kmax_i bounds key dimension i. The first term is the F16
+// query's own rounding; F16 x F16 products are exact in F32; each side's F32
+// accumulation of 128 products, its head ReLU and the four-head sum add below
+// 160 * 2^-24 relative even if the matrix cores truncate, under 270 * 2^-24.
+// kSelErrAcc = 2^-15 keeps a margin over both.
+constexpr float kSelErrAcc = 1.0F / 32768.0F;
+constexpr float kSelErrAbs = 1.0F / 16777216.0F;
+// Rows whose boundary band exceeds this many blocks rescore it in place and
+// rank the whole row again.
+constexpr std::uint32_t kSelBand = 1024;
+// F16 queries overflow at 65520; rows reaching this magnitude rescore exactly.
+constexpr float kSelQueryLimit = 65504.0F;
+
+// Query rows staged for SelectScoreHead: one padding float per head keeps the
+// four heads read together on distinct LDS banks.
+constexpr std::uint32_t kSelQueryStride = kSelectDim + 1;
+
+/// One head's ReLU term of SelectScoreBlock, with bitwise the same F32
+/// operations: summing the four heads' terms onto 0 in head order reproduces
+/// SelectScoreBlock's total. The pairwise tree (partial[l] += partial[l + d]
+/// for d = 16 .. 1) is evaluated depth first, so few partial sums are live:
+/// SelectMarkKernel keeps its occupancy.
+__device__ __forceinline__ float SelectScoreHead(const float* query,
+                                                 const __half* key) {
+#pragma clang fp reassociate(off)
+  const auto leaf = [&](unsigned lane) {
+    float dot = 0.0F;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i)
+      dot = fmaf(query[lane + i * 32], __half2float(key[lane + i * 32]), dot);
+    return dot;
+  };
+  const auto s16 = [&](unsigned l) { return leaf(l) + leaf(l + 16); };
+  const auto s8 = [&](unsigned l) {
+    const float a = s16(l);
+    __builtin_amdgcn_sched_barrier(0);
+    const float b = s16(l + 8);
+    __builtin_amdgcn_sched_barrier(0);
+    return a + b;
+  };
+  const auto s4 = [&](unsigned l) {
+    const float a = s8(l);
+    __builtin_amdgcn_sched_barrier(0);
+    const float b = s8(l + 4);
+    __builtin_amdgcn_sched_barrier(0);
+    return a + b;
+  };
+  const float s2_0 = s4(0) + s4(2);
+  const float s2_1 = s4(1) + s4(3);
+  return fmaxf(s2_0 + s2_1, 0.0F);
+}
+
+/// Per-thread share of a row's score error bound (see kSelErrAcc), reduced
+/// per wave into wave_sums; infinite for rows the matrix cores cannot score.
+/// Also stages the row's queries for SelectScoreHead. Issued before the
+/// threshold search so its loads overlap it.
+template<std::uint32_t kBlock>
+__device__ void StageRowBound(const float* row_q, const std::uint32_t* key_max,
+                              float* query, float* wave_sums) {
+  float bound = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < kSelectHeads * kSelectDim;
+       i += kBlock) {
+    const float value = row_q[i];
+    query[(i / kSelectDim * kSelQueryStride) + (i % kSelectDim)] = value;
+    const float a = fabsf(value);
+    // The F16 query's own rounding error, then the accumulation terms.
+    const float rounding =
+        fabsf(value - static_cast<float>(static_cast<_Float16>(value)));
+    const std::uint32_t bits = key_max[i % kSelectDim];
+    const float k_mag =
+        bits >= 0x7C00U
+            ? INFINITY
+            : __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
+    bound += a < kSelQueryLimit
+                 ? (rounding + (kSelErrAcc * a) + kSelErrAbs) * k_mag
+                 : INFINITY;
+  }
+#pragma unroll
+  for (int offset = 16; offset != 0; offset >>= 1)
+    bound += XorLane(bound, offset);
+  if ((threadIdx.x & 31U) == 0)
+    wave_sums[threadIdx.x >> 5U] = bound;
+}
+
+/// SelectMarkKernel<.., true>'s band repair for one row (see there). Writes
+/// the mask words and returns true, or, when the band exceeds kSelBand blocks,
+/// stores the band's exact scores, clears the words and returns false.
+template<std::uint32_t kBlock>
+__device__ bool RepairSelection(std::uint32_t* words, float* row_scores,
+                                const float* query, const __half* blocks,
+                                std::uint32_t complete, std::uint32_t budget,
+                                std::uint32_t threshold, std::uint32_t* band,
+                                float* band_score, float* wave_sums,
+                                std::uint32_t* band_count,
+                                std::uint32_t* high_count, bool aligned) {
+  // StageRowBound's wave sums; the threshold search synchronized since.
+  float bound = 0.0F;
+  for (std::uint32_t w = 0; w < kBlock / 32; ++w)
+    bound += wave_sums[w];
+  // Twice the per-score bound, widened for the bound's own F32 rounding.
+  const float width = 2.0F * 1.001F * bound;
+  const float center = __uint_as_float(threshold);
+  float lo = center - width;
+  float hi = center + width;
+  if (!(width <= 3.0e38F)) {
+    lo = -INFINITY;
+    hi = INFINITY;
+  }
+  std::uint32_t highs = 0;
+  const auto classify = [&](float v, std::uint32_t b, std::uint32_t& bits) {
+    if (v > hi) {
+      bits |= 1U << (b % 32);
+    } else if (v >= lo) {
+      const std::uint32_t slot = atomicAdd(band_count, 1U);
+      if (slot < kSelBand)
+        band[slot] = b;
+    }
+  };
+  for (std::uint32_t w = threadIdx.x; w * 32 < complete; w += kBlock) {
+    const std::uint32_t b0 = w * 32;
+    std::uint32_t bits = 0;
+    if (b0 + 31 < complete && aligned) {
+      float4 v[8];
+#pragma unroll
+      for (std::uint32_t j = 0; j < 8; ++j)
+        v[j] = reinterpret_cast<const float4*>(row_scores + b0)[j];
+#pragma unroll
+      for (std::uint32_t j = 0; j < 8; ++j) {
+        classify(v[j].x, b0 + (4 * j), bits);
+        classify(v[j].y, b0 + (4 * j) + 1, bits);
+        classify(v[j].z, b0 + (4 * j) + 2, bits);
+        classify(v[j].w, b0 + (4 * j) + 3, bits);
+      }
+    } else {
+      for (std::uint32_t j = 0; j < 32 && b0 + j < complete; ++j)
+        classify(row_scores[b0 + j], b0 + j, bits);
+    }
+    words[w] = bits;
+    highs += __popc(bits);
+  }
+  if (highs != 0)
+    atomicAdd(high_count, highs);
+  __syncthreads();
+  const std::uint32_t m = *band_count;
+  if (m <= kSelBand) {
+    // Four lanes per block, one head each, summed in head order.
+    const std::uint32_t head = threadIdx.x % kSelectHeads;
+    const std::uint32_t group = threadIdx.x & ~(kSelectHeads - 1);
+    for (std::uint32_t i0 = 0; i0 < m; i0 += kBlock / kSelectHeads) {
+      const std::uint32_t i = i0 + (threadIdx.x / kSelectHeads);
+      const std::uint32_t b = band[min(i, m - 1)];
+      const float term =
+          SelectScoreHead(query + (head * kSelQueryStride),
+                          blocks + (std::size_t{b} * kSelectDim));
+      float total = 0.0F;
+#pragma unroll
+      for (std::uint32_t h = 0; h < kSelectHeads; ++h)
+        total += __shfl(term, static_cast<int>((group + h) & 31U), 32);
+      if (head == 0 && i < m) {
+        band_score[i] = total;
+        row_scores[b] = total;
+      }
+    }
+    __syncthreads();
+    // Fewer than `budget` scores exceed the threshold, so rank >= 1 remains.
+    const std::uint32_t rank_limit = budget - *high_count;
+    for (std::uint32_t i = threadIdx.x; i < m; i += kBlock) {
+      const float s = band_score[i];
+      const std::uint32_t b = band[i];
+      std::uint32_t rank = 0;
+      for (std::uint32_t j = 0; j < m; ++j) {
+        const float other = band_score[j];
+        rank += (other > s || (other == s && band[j] < b)) ? 1U : 0U;
+      }
+      if (rank < rank_limit)
+        atomicOr(&words[b / 32], 1U << (b % 32));
+    }
+    return true;
+  }
+  for (std::uint32_t b = threadIdx.x; b < complete; b += kBlock) {
+    const float v = row_scores[b];
+    if (v >= lo && v <= hi) {
+      float total = 0.0F;
+      for (std::uint32_t h = 0; h < kSelectHeads; ++h)
+        total += SelectScoreHead(query + (h * kSelQueryStride),
+                                 blocks + (std::size_t{b} * kSelectDim));
+      row_scores[b] = total;
+    }
+  }
+  __threadfence_block();
+  __syncthreads();
+  for (std::uint32_t w = threadIdx.x; w * 32 < complete; w += kBlock)
+    words[w] = 0;
+  __syncthreads();
+  return false;
 }
 
 /// Locate a descending histogram rank cooperatively over kBins bins with a
@@ -607,19 +808,32 @@ __device__ void FindHistogramThreshold(const std::uint32_t* histogram,
 /// Every score participates, and the final mask keeps lowest-index ties.
 /// Narrow batches use 1,024 threads per row: a single row's passes over its
 /// scores are bound by how much one block keeps in flight.
-template<std::uint32_t kBlock, bool kRows = false>
+/// kRepair ranks SelectScoreWmmaKernel's scores, then rescores with
+/// SelectScoreBlock every block within twice the error bound of the
+/// threshold. Blocks above that band are in the exact top-k and blocks below
+/// it are out, so ranking the band by exact score (lowest index first among
+/// ties) reproduces SelectScoreKernel's selection bit for bit. Band scores are
+/// written back, so the stored scores rank to the returned mask.
+template<std::uint32_t kBlock, bool kRepair = false, bool kRows = false>
 __launch_bounds__(kBlock) __global__
-    void SelectMarkKernel(std::uint32_t* mask, const float* scores,
+    void SelectMarkKernel(std::uint32_t* mask, float* scores,
                           const std::uint32_t* start_pos,
                           std::uint32_t first_token, std::uint32_t ratio,
                           std::uint32_t budget, std::uint32_t mask_words,
-                          std::uint32_t max_blocks,
+                          std::uint32_t max_blocks, const float* q = nullptr,
+                          const __half* blocks = nullptr,
+                          const std::uint32_t* key_max = nullptr,
                           [[maybe_unused]] AttentionBatchTable table = {}) {
   __shared__ std::uint32_t candidates[4096];
   __shared__ std::uint32_t hist[256];
   __shared__ std::uint32_t candidate_count;
   __shared__ std::uint32_t wave_ties[kBlock / 32];
   __shared__ std::uint32_t state[3];  // threshold, remaining, bin count
+  __shared__ std::uint32_t band_count;
+  __shared__ std::uint32_t high_count;
+  __shared__ float band_score[kRepair ? kSelBand : 1];
+  __shared__ float wave_sums[kBlock / 32];
+  __shared__ float row_query[kRepair ? kSelectHeads * kSelQueryStride : 1];
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t pos =
       BatchPosition<kRows>(table, start_pos, t) + first_token;
@@ -638,111 +852,137 @@ __launch_bounds__(kBlock) __global__
   const std::uint32_t wave = threadIdx.x >> 5;
   // Short rows already fit the original histogram cheaply.
   const bool windowed = complete >= 4096;
-  std::uint32_t maximum = 0;
-  if (windowed) {
-    maximum = threadIdx.x < min(complete, kThreads) ? sc[threadIdx.x] : 0u;
+  std::uint32_t threshold = 0;
+  std::uint32_t remaining = 0;
+  const auto find_threshold = [&] {
+    __syncthreads();  // a second search reuses the shared state
+    std::uint32_t maximum = 0;
+    if (windowed) {
+      maximum = threadIdx.x < min(complete, kThreads) ? sc[threadIdx.x] : 0u;
 #pragma unroll
-    for (unsigned offset = 16; offset > 0; offset /= 2)
-      maximum = max(maximum, XorLane(maximum, offset));
-    if (lane == 0)
-      wave_ties[wave] = maximum;
-    __syncthreads();
-    for (unsigned w = 0; w < kBlock / 32; ++w)
-      maximum = max(maximum, wave_ties[w]);
-  }
-  // Finer bins reduce contention among scores with similar exponents.
-  // The sample only places the window: clipped tails are still counted.
-  unsigned prefix_bits = windowed ? 14 : 20;
-  unsigned base =
-      (maximum >> prefix_bits) > 2047 ? (maximum >> prefix_bits) - 2047 : 0;
-  if (threadIdx.x == 0)
-    candidate_count = 0;
-  // Visit every score of the row. Aligned rows give each thread four
-  // 16-byte loads per step, issued before any of them is used.
-  const auto for_each_score = [&](auto&& visit) {
-    constexpr std::uint32_t kLoads = 4;
-    constexpr std::uint32_t kStep = kLoads * 4;
-    for (std::uint32_t b = threadIdx.x * kStep; b < complete;
-         b += blockDim.x * kStep) {
-      if (b + kStep - 1 < complete && max_blocks % 4 == 0) {
-        uint4 v[kLoads];
+      for (unsigned offset = 16; offset > 0; offset /= 2)
+        maximum = max(maximum, XorLane(maximum, offset));
+      if (lane == 0)
+        wave_ties[wave] = maximum;
+      __syncthreads();
+      for (unsigned w = 0; w < kBlock / 32; ++w)
+        maximum = max(maximum, wave_ties[w]);
+    }
+    // Finer bins reduce contention among scores with similar exponents.
+    // The sample only places the window: clipped tails are still counted.
+    unsigned prefix_bits = windowed ? 14 : 20;
+    unsigned base =
+        (maximum >> prefix_bits) > 2047 ? (maximum >> prefix_bits) - 2047 : 0;
+    if (threadIdx.x == 0)
+      candidate_count = 0;
+    // Visit every score of the row. Aligned rows give each thread four
+    // 16-byte loads per step, issued before any of them is used.
+    const auto for_each_score = [&](auto&& visit) {
+      constexpr std::uint32_t kLoads = 4;
+      constexpr std::uint32_t kStep = kLoads * 4;
+      for (std::uint32_t b = threadIdx.x * kStep; b < complete;
+           b += blockDim.x * kStep) {
+        if (b + kStep - 1 < complete && max_blocks % 4 == 0) {
+          uint4 v[kLoads];
 #pragma unroll
-        for (std::uint32_t j = 0; j < kLoads; ++j)
-          v[j] = *reinterpret_cast<const uint4*>(sc + b + (j * 4));
+          for (std::uint32_t j = 0; j < kLoads; ++j)
+            v[j] = *reinterpret_cast<const uint4*>(sc + b + (j * 4));
 #pragma unroll
-        for (std::uint32_t j = 0; j < kLoads; ++j) {
-          visit(v[j].x);
-          visit(v[j].y);
-          visit(v[j].z);
-          visit(v[j].w);
+          for (std::uint32_t j = 0; j < kLoads; ++j) {
+            visit(v[j].x);
+            visit(v[j].y);
+            visit(v[j].z);
+            visit(v[j].w);
+          }
+        } else {
+          for (std::uint32_t j = 0; j < kStep && b + j < complete; ++j)
+            visit(sc[b + j]);
         }
-      } else {
-        for (std::uint32_t j = 0; j < kStep && b + j < complete; ++j)
-          visit(sc[b + j]);
       }
+    };
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      for (unsigned i = threadIdx.x; i < 4096; i += blockDim.x)
+        candidates[i] = 0;
+      __syncthreads();
+      const auto bin = [&](std::uint32_t value) {
+        const auto key = value >> prefix_bits;
+        return key > base ? min(key - base, 4095u) : 0u;
+      };
+      for_each_score(
+          [&](std::uint32_t v) { atomicAdd(&candidates[bin(v)], 1u); });
+      __syncthreads();
+      FindHistogramThreshold<4096, kBlock>(candidates, budget, wave_ties,
+                                           state);
+      if (!windowed || attempt != 0 ||
+          (state[0] != 4095 && (state[0] != 0 || base == 0)))
+        break;
+      // A clipped threshold needs a histogram over the full 32-bit keys.
+      prefix_bits = 20;
+      base = 0;
     }
-  };
-  for (unsigned attempt = 0; attempt < 2; ++attempt) {
-    for (unsigned i = threadIdx.x; i < 4096; i += blockDim.x)
-      candidates[i] = 0;
-    __syncthreads();
-    const auto bin = [&](std::uint32_t value) {
-      const auto key = value >> prefix_bits;
-      return key > base ? min(key - base, 4095u) : 0u;
-    };
-    for_each_score(
-        [&](std::uint32_t v) { atomicAdd(&candidates[bin(v)], 1u); });
-    __syncthreads();
-    FindHistogramThreshold<4096, kBlock>(candidates, budget, wave_ties, state);
-    if (!windowed || attempt != 0 ||
-        (state[0] != 4095 && (state[0] != 0 || base == 0)))
-      break;
-    // A clipped threshold needs a histogram over the full 32-bit keys.
-    prefix_bits = 20;
-    base = 0;
-  }
-  std::uint32_t prefix = (base + state[0]) << prefix_bits;
-  std::uint32_t remaining = state[1];
-  // Reuse the first histogram as a bounded candidate list. If its bin is
-  // larger, later radix passes read the original scores instead.
-  const bool compact = state[2] <= 4096 && remaining != state[2];
-  const std::uint32_t input_count = compact ? state[2] : complete;
-  if (compact) {
-    // Candidate order is irrelevant: only their values are refined.
-    const auto keep = [&](std::uint32_t v) {
-      if ((v & (~0u << prefix_bits)) == prefix)
-        candidates[atomicAdd(&candidate_count, 1u)] = v;
-    };
-    for_each_score(keep);
-    __syncthreads();
-  }
-  // A whole bin can be accepted as soon as its count fills the remaining
-  // budget. Otherwise refine the remaining bits, at most eight per pass.
-  for (unsigned bits = prefix_bits; bits > 0 && remaining != state[2];) {
-    const unsigned digit_bits = min(bits, 8u);
-    const std::uint32_t prefix_mask = ~0u << bits;
-    bits -= digit_bits;
-    const std::uint32_t radix_mask = (1u << digit_bits) - 1;
-    if (threadIdx.x < 256)
-      hist[threadIdx.x] = 0;
-    __syncthreads();
-    const auto count_digit = [&](std::uint32_t v) {
-      if ((v & prefix_mask) == prefix)
-        atomicAdd(&hist[(v >> bits) & radix_mask], 1u);
-    };
-    if (compact) {
-      for (std::uint32_t b = threadIdx.x; b < input_count; b += blockDim.x)
-        count_digit(candidates[b]);
-    } else {
-      for_each_score(count_digit);
-    }
-    __syncthreads();
-    FindHistogramThreshold<256, kBlock>(hist, remaining, wave_ties, state);
-    prefix |= state[0] << bits;
+    std::uint32_t prefix = (base + state[0]) << prefix_bits;
     remaining = state[1];
-    __syncthreads();
+    // Reuse the first histogram as a bounded candidate list. If its bin is
+    // larger, later radix passes read the original scores instead.
+    const bool compact = state[2] <= 4096 && remaining != state[2];
+    const std::uint32_t input_count = compact ? state[2] : complete;
+    if (compact) {
+      // Candidate order is irrelevant: only their values are refined.
+      const auto keep = [&](std::uint32_t v) {
+        if ((v & (~0u << prefix_bits)) == prefix)
+          candidates[atomicAdd(&candidate_count, 1u)] = v;
+      };
+      for_each_score(keep);
+      __syncthreads();
+    }
+    // A whole bin can be accepted as soon as its count fills the remaining
+    // budget. Otherwise refine the remaining bits, at most eight per pass.
+    for (unsigned bits = prefix_bits; bits > 0 && remaining != state[2];) {
+      const unsigned digit_bits = min(bits, 8u);
+      const std::uint32_t prefix_mask = ~0u << bits;
+      bits -= digit_bits;
+      const std::uint32_t radix_mask = (1u << digit_bits) - 1;
+      if (threadIdx.x < 256)
+        hist[threadIdx.x] = 0;
+      __syncthreads();
+      const auto count_digit = [&](std::uint32_t v) {
+        if ((v & prefix_mask) == prefix)
+          atomicAdd(&hist[(v >> bits) & radix_mask], 1u);
+      };
+      if (compact) {
+        for (std::uint32_t b = threadIdx.x; b < input_count; b += blockDim.x)
+          count_digit(candidates[b]);
+      } else {
+        for_each_score(count_digit);
+      }
+      __syncthreads();
+      FindHistogramThreshold<256, kBlock>(hist, remaining, wave_ties, state);
+      prefix |= state[0] << bits;
+      remaining = state[1];
+      __syncthreads();
+    }
+    threshold = prefix;
+  };
+  if constexpr (kRepair) {
+    StageRowBound<kBlock>(q + std::size_t{t} * kSelectHeads * kSelectDim,
+                          key_max, row_query, wave_sums);
+    if (threadIdx.x == 0) {
+      band_count = 0;
+      high_count = 0;
+    }
   }
-  const std::uint32_t threshold = prefix;
+  find_threshold();
+  if constexpr (kRepair) {
+    if (RepairSelection<kBlock>(words, scores + std::size_t{t} * max_blocks,
+
+                                row_query, blocks, complete, budget, threshold,
+                                candidates, band_score, wave_sums, &band_count,
+                                &high_count, max_blocks % 4 == 0)) {
+      return;
+    }
+    // The band overflowed: its exact scores are stored, rank them again.
+    find_threshold();
+  }
   // Blocks strictly above the threshold are in; the first `remaining` ties
   // in index order fill the budget. Ties are ranked with a wave ballot and
   // a per-chunk scan over the eight waves.
@@ -1351,8 +1591,6 @@ constexpr std::uint32_t kWmmaHeadDim = 256;
 
 constexpr std::uint32_t kWmmaKvHeads = 2;
 
-constexpr std::uint32_t kWmmaKvWidth = kWmmaKvHeads * kWmmaHeadDim;
-
 constexpr std::uint32_t kWmmaHeads = 2;  // query heads per block, divides GQA
 
 // Sixteen queries keep the causal-tail accumulator in registers.
@@ -1375,10 +1613,6 @@ constexpr std::uint32_t kWmmaPassWords = 256 * 8;
 
 constexpr std::uint32_t kWmmaMemberShift = 28;
 
-// Qwen4's sparse prefill attends at most this many selected blocks per
-// four-query group (the tail excluded).
-constexpr unsigned kWmmaUnionCap = 640;
-
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2
 /// heads (a row block is 16 queries of one head, grid.y over head pairs).
 /// The sparse window packs four queries x twelve heads into three row
@@ -1386,14 +1620,8 @@ constexpr unsigned kWmmaUnionCap = 640;
 /// tiles are gathered from the union of the block's query selections and
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
-/// Qwen4-35B-A3B (16 query heads) caps that union at kWmmaUnionCap blocks
-/// (Loom's capped-union rule, approximate): blocks chosen by all four
-/// queries go first, then by three, two and one, each tier in block order;
-/// the always-visible tail stays, and every query still applies its own mask
-/// inside the capped union. The result depends on the four-query grouping.
-/// Flash-Next (24 heads) keeps the exact union.
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         std::uint32_t kQueryHeads>
+         std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -1403,10 +1631,13 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
-  // Query heads per KV head, and the row width of the q and output rows.
+  // Query heads per KV head (of the whole model).
   constexpr std::uint32_t kWmmaGqa = kQueryHeads / kWmmaKvHeads;
-  constexpr std::uint32_t kWmmaAttnWidth = kQueryHeads * kWmmaHeadDim;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
+  // A TP rank holds whole query groups of fewer KV heads; each head's work is
+  // unchanged, only the row widths follow the heads present.
+  constexpr std::uint32_t kAttnWidth = kKvHeads * kWmmaGqa * kWmmaHeadDim;
+  constexpr std::uint32_t kKvWidth = kKvHeads * kWmmaHeadDim;
   constexpr std::uint32_t kRowBlocks = kPackHeads
                                            ? (kQueryRows * kWmmaGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
@@ -1438,10 +1669,10 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // This improves cache reuse without changing any query's key sweep.
   const std::uint32_t linear = blockIdx.y * gridDim.x + blockIdx.x;
   const std::uint32_t query_group =
-      first_query_group + (kPackHeads ? linear / kWmmaKvHeads : blockIdx.x);
+      first_query_group + (kPackHeads ? linear / kKvHeads : blockIdx.x);
   const std::uint32_t query_start = query_group * kQueryRows;
   const std::uint32_t kv_head =
-      kPackHeads ? linear % kWmmaKvHeads : blockIdx.y / (kWmmaGqa / kWmmaHeads);
+      kPackHeads ? linear % kKvHeads : blockIdx.y / (kWmmaGqa / kWmmaHeads);
   const std::uint32_t first_query_head =
       kPackHeads ? kv_head * kWmmaGqa
                  : (kv_head * kWmmaGqa) +
@@ -1492,8 +1723,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const std::uint32_t local_query = row_query(s_rb, sub);
     const bool live = row_live(s_rb, sub);
     const float* q_row =
-        q +
-        (static_cast<std::size_t>(live ? local_query : 0) * kWmmaAttnWidth) +
+        q + (static_cast<std::size_t>(live ? local_query : 0) * kAttnWidth) +
         (static_cast<std::size_t>(live ? row_head(s_rb, sub) : 0) * kHeadDim);
 #pragma unroll
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
@@ -1679,69 +1909,6 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
       }
     }
-    if constexpr (kPackHeads && kQueryHeads == 16) {
-      static_assert(kQueryRows == 4, "the union cap ranks four-query tiers");
-      __syncthreads();  // the list is complete
-      // Room for the capped selections plus the tail (at most two blocks).
-      __shared__ unsigned kept_list[kWmmaUnionCap + 8];
-      const unsigned per = (selected + 255) / 256;
-      const unsigned lo = min(selected, tid * per);
-      const unsigned hi = min(selected, lo + per);
-      // Tier of an entry: how many queries selected it, 5 for the tail.
-      const auto entry_tier = [&](unsigned e) -> unsigned {
-        if ((e & ((1u << kMemberShift) - 1u)) >= tail_block)
-          return 5;
-        return __popc(e >> kMemberShift);
-      };
-      unsigned c[6] = {};
-      if (compact) {
-        for (unsigned i = lo; i < hi; ++i)
-          ++c[entry_tier(union_words[i])];
-      }
-      // Tier counts fit 16 bits (at most kListCapacity entries).
-      unsigned p12 = 0, p34 = 0;
-      const unsigned t12 = scan_counts(c[1] | (c[2] << 16), &p12);
-      __syncthreads();
-      const unsigned t34 = scan_counts(c[3] | (c[4] << 16), &p34);
-      __syncthreads();
-      const unsigned total[5] = {0, t12 & 0xFFFFu, t12 >> 16, t34 & 0xFFFFu,
-                                 t34 >> 16};
-      const unsigned before[5] = {0, p12 & 0xFFFFu, p12 >> 16, p34 & 0xFFFFu,
-                                  p34 >> 16};
-      const unsigned sel = total[1] + total[2] + total[3] + total[4];
-      if (compact && sel > kWmmaUnionCap) {
-        // The cut tier and how many of its blocks still fit.
-        unsigned cut = 0, quota = 0, kept_above = 0;
-        for (unsigned t = 4; t >= 1; --t) {
-          if (kept_above + total[t] >= kWmmaUnionCap) {
-            cut = t;
-            quota = kWmmaUnionCap - kept_above;
-            break;
-          }
-          kept_above += total[t];
-        }
-        unsigned rank = before[cut];
-        unsigned keep_count = 0;
-        for (unsigned i = lo; i < hi; ++i) {
-          const unsigned t = entry_tier(union_words[i]);
-          keep_count += (t > cut || (t == cut && rank++ < quota)) ? 1u : 0u;
-        }
-        unsigned dst = 0;
-        const unsigned kept = scan_counts(keep_count, &dst);
-        rank = before[cut];
-        for (unsigned i = lo; i < hi; ++i) {
-          const unsigned e = union_words[i];
-          const unsigned t = entry_tier(e);
-          if (t > cut || (t == cut && rank++ < quota))
-            kept_list[dst++] = e;
-        }
-        __syncthreads();
-        for (unsigned i = tid; i < kept; i += 256)
-          union_words[i] = kept_list[i];
-        selected = kept;
-        __syncthreads();
-      }
-    }
     __syncthreads();
   }
   // Word `w` of the non-compact union.
@@ -1846,8 +2013,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const std::uint32_t key_position = tile_key(tile, v_key);
     const bool live = key_position < context_end;
     const auto* src =
-        v_base +
-        (static_cast<std::size_t>(live ? key_position : 0) * kWmmaKvWidth);
+        v_base + (static_cast<std::size_t>(live ? key_position : 0) * kKvWidth);
 #pragma unroll
     for (std::uint32_t j = 0; j < kVRegs; ++j) {
       dst[j] = live ? *reinterpret_cast<const uint4*>(src + (j * 8))
@@ -1865,8 +2031,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       dst[n] =
           live ? *reinterpret_cast<const uint4*>(
                      k_base +
-                     (static_cast<std::size_t>(key_position) * kWmmaKvWidth) +
-                     d8)
+                     (static_cast<std::size_t>(key_position) * kKvWidth) + d8)
                : make_uint4(0u, 0u, 0u, 0u);
     }
   };
@@ -2202,7 +2367,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
         const float denominator = row_sum[(rb * 16) + row];
         const std::size_t offset =
-            (static_cast<std::size_t>(row_query(rb, row)) * kWmmaAttnWidth) +
+            (static_cast<std::size_t>(row_query(rb, row)) * kAttnWidth) +
             (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
             (dim_tile * 16) + sub;
         float value =
@@ -2353,13 +2518,16 @@ void RerotateKeys(const __half* source, __half* destination,
                        rotary, pos_stride, theta, rope, from, to);
 }
 
+// Workgroups per row of a decode pass's block scores (SelectScoreKernel).
+constexpr std::uint32_t kSelectScoreGroups = 128;
+
 void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   float* scores, std::uint32_t n_tokens,
                   const std::uint32_t* start_pos, std::uint32_t first_token,
                   std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
-                  std::uint32_t live_blocks, bool prefill) {
+                  std::uint32_t live_blocks) {
   if (heads != kSelectHeads || dim != kSelectDim) {
     return;
   }
@@ -2368,25 +2536,39 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   // launch passes its live range, sparing the empty workgroups.
   const std::uint32_t grid_blocks =
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
-  if (prefill) {
-    const dim3 grid((n_tokens + kTiledQueries - 1) / kTiledQueries,
-                    (grid_blocks + kTiledChunk - 1) / kTiledChunk);
-    hipLaunchKernelGGL(SelectScoreTiledKernel, grid, dim3(kTiledThreads), 0,
-                       stream, q, blocks, scores, n_tokens, start_pos,
-                       first_token, ratio, budget, max_blocks);
+  // Prompt passes (more than 8 rows) score on the matrix cores; decode and
+  // draft verification keep SelectScoreKernel.
+  if (n_tokens > 8) {
+    auto* key_max = reinterpret_cast<std::uint32_t*>(
+        scores + (static_cast<std::size_t>(n_tokens) * max_blocks));
+    (void)hipMemsetAsync(key_max, 0, kSelectDim * sizeof(std::uint32_t),
+                         stream);
+    const dim3 wgrid(
+        (n_tokens + kSelTok - 1) / kSelTok,
+        (grid_blocks + (kSelKeys * kSelChunks) - 1) / (kSelKeys * kSelChunks));
+    hipLaunchKernelGGL(SelectScoreWmmaKernel, wgrid, dim3(256), 0, stream, q,
+                       blocks, scores, n_tokens, start_pos, first_token, ratio,
+                       budget, max_blocks, grid_blocks, key_max);
+    hipLaunchKernelGGL((SelectMarkKernel<kThreads, true>), dim3(n_tokens),
+                       dim3(kThreads), 0, stream, mask, scores, start_pos,
+                       first_token, ratio, budget, mask_words, max_blocks, q,
+                       blocks, key_max, AttentionBatchTable{});
+    return;
   } else {
-    const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
-    hipLaunchKernelGGL(SelectScoreKernel<>, grid, dim3(kThreads), 0, stream,
-                       q, blocks, scores, n_tokens, start_pos, first_token,
-                       ratio, budget, max_blocks, AttentionBatchTable{});
+    const std::uint32_t groups =
+        std::min(kSelectScoreGroups, (grid_blocks + kThreads - 1) / kThreads);
+    hipLaunchKernelGGL(SelectScoreKernel<>, dim3(n_tokens, groups),
+                       dim3(kThreads), 0, stream, q, blocks, scores, start_pos,
+                       first_token, ratio, budget, max_blocks,
+                       AttentionBatchTable{});
   }
   constexpr std::uint32_t kNarrowMarkThreads = 1024;
   const auto mark = n_tokens <= 4 ? SelectMarkKernel<kNarrowMarkThreads>
                                   : SelectMarkKernel<kThreads>;
-  hipLaunchKernelGGL(mark, dim3(n_tokens),
-                     dim3(n_tokens <= 4 ? kNarrowMarkThreads : kThreads), 0,
-                     stream, mask, scores, start_pos, first_token, ratio,
-                     budget, mask_words, max_blocks, AttentionBatchTable{});
+  hipLaunchKernelGGL(
+      mark, dim3(n_tokens), dim3(n_tokens <= 4 ? kNarrowMarkThreads : kThreads),
+      0, stream, mask, scores, start_pos, first_token, ratio, budget,
+      mask_words, max_blocks, nullptr, nullptr, nullptr, AttentionBatchTable{});
 }
 
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,
@@ -2441,14 +2623,18 @@ std::uint32_t WmmaCausalAttentionContextLimit(std::uint32_t heads,
                                               std::uint32_t kv_heads,
                                               std::uint32_t d,
                                               std::uint32_t ratio) {
-  // Flash-Next packs 24 query heads, Qwen4-35B-A3B 16, over two KV heads.
-  if (!AnyKnownGeometry([&](const Geometry& g) { return heads == g.heads; }) ||
-      kv_heads != kWmmaKvHeads || d != kWmmaHeadDim || ratio != kWmmaRatio)
+  // Flash-Next packs 24 query heads, Qwen4-35B-A3B 16, over two KV heads. A
+  // Flash-Next TP2 rank holds one KV head with its 12 query heads.
+  const bool whole =
+      kv_heads == kWmmaKvHeads &&
+      AnyKnownGeometry([&](const Geometry& g) { return heads == g.heads; });
+  const bool tp_rank = kv_heads == 1 && heads == 12;
+  if (!(whole || tp_rank) || d != kWmmaHeadDim || ratio != kWmmaRatio)
     return 0;
   return (std::uint32_t{1} << kWmmaMemberShift) * kWmmaRatio;
 }
 
-template<std::uint32_t kQueryHeads>
+template<std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads>
 static void LaunchWmmaCausalAttention(
     const float* q, const float* gate, const __half* k_cache,
     const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
@@ -2461,9 +2647,9 @@ static void LaunchWmmaCausalAttention(
         last_only ? (n_tokens - 1) / kPackedQueries : 0;
     const dim3 grid(
         (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
-        kWmmaKvHeads);
+        kKvHeads);
     hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
-                                                  true, kQueryHeads>),
+                                                  true, kQueryHeads, kKvHeads>),
                        grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                        v_cache, mask, mask_words, out, start_pos, n_tokens,
                        first_group);
@@ -2473,9 +2659,9 @@ static void LaunchWmmaCausalAttention(
       last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
   const dim3 grid(
       (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
-      kWmmaKvHeads * (kGqa / kWmmaHeads));
+      kKvHeads * (kGqa / kWmmaHeads));
   hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
-                                                false, kQueryHeads>),
+                                                false, kQueryHeads, kKvHeads>),
                      grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache,
                      mask, mask_words, out, start_pos, n_tokens, first_group);
 }
@@ -2503,7 +2689,11 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         live_words > mask_words)
       return false;
   }
-  if (heads == 24) {
+  if (kv_heads == 1) {
+    LaunchWmmaCausalAttention<24, 1>(q, gate, k_cache, v_cache, mask,
+                                     mask_words, out, n_tokens, start_pos,
+                                     stream, last_only);
+  } else if (heads == 24) {
     LaunchWmmaCausalAttention<24>(q, gate, k_cache, v_cache, mask, mask_words,
                                   out, n_tokens, start_pos, stream, last_only);
   } else {
@@ -2576,13 +2766,15 @@ void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
   // As the single-session launch: score columns past a row's complete
   // blocks return at once. The selection is the exact top `budget` with
   // lowest-index ties at any block size.
-  const dim3 grid(n_rows, (max_blocks + kThreads - 1) / kThreads);
+  const dim3 grid(n_rows, std::min(kSelectScoreGroups,
+                                   (max_blocks + kThreads - 1) / kThreads));
   hipLaunchKernelGGL(SelectScoreKernel<true>, grid, dim3(kThreads), 0, stream,
-                     q, nullptr, scores, n_rows, nullptr, 0U, ratio, budget,
-                     max_blocks, table);
-  hipLaunchKernelGGL((SelectMarkKernel<kThreads, true>), dim3(n_rows),
+                     q, nullptr, scores, nullptr, 0U, ratio, budget, max_blocks,
+                     table);
+  hipLaunchKernelGGL((SelectMarkKernel<kThreads, false, true>), dim3(n_rows),
                      dim3(kThreads), 0, stream, mask, scores, nullptr, 0U,
-                     ratio, budget, mask_words, max_blocks, table);
+                     ratio, budget, mask_words, max_blocks, nullptr, nullptr,
+                     nullptr, table);
 }
 
 void AttentionBatch(const float* q, const std::uint32_t* mask,
@@ -2593,16 +2785,24 @@ void AttentionBatch(const float* q, const std::uint32_t* mask,
                     std::uint32_t* counts, std::uint32_t list_capacity,
                     std::uint32_t dense_extent, AttentionBatchTable table,
                     hipStream_t stream) {
-  // The decode route of Attention: lists at ratio 4, split partials.
-  if (d != 256 || ratio != 4 || mask == nullptr || lists == nullptr ||
-      counts == nullptr || list_capacity == 0 || partials == nullptr ||
-      (heads / kv_heads) % 4 != 0 || n_rows == 0) {
+  // The decode route of Attention: lists at ratio 4, split partials. Without
+  // a mask every row takes the dense sweep, which reads no list.
+  if (d != 256 || ratio != 4 ||
+      (mask != nullptr &&
+       (lists == nullptr || counts == nullptr || list_capacity == 0)) ||
+      partials == nullptr || (heads / kv_heads) % 4 != 0 || n_rows == 0) {
     return;
   }
   const std::uint32_t z = std::max(splits, 1U);
-  hipLaunchKernelGGL(CompactSelectionKernel<true>, dim3(n_rows), dim3(kThreads),
-                     0, stream, mask, mask_words, nullptr, ratio, lists, counts,
-                     list_capacity, table);
+  if (mask == nullptr) {
+    lists = nullptr;
+    counts = nullptr;
+    list_capacity = 0;
+  } else {
+    hipLaunchKernelGGL(CompactSelectionKernel<true>, dim3(n_rows),
+                       dim3(kThreads), 0, stream, mask, mask_words, nullptr,
+                       ratio, lists, counts, list_capacity, table);
+  }
   // Every head's arithmetic is the same in a block of two or four heads.
   hipLaunchKernelGGL((AttentionKernel<4, true>), dim3(heads / 4, n_rows, z),
                      dim3(kThreads), 0, stream, q, nullptr, nullptr, mask,

@@ -180,8 +180,8 @@ struct DiskStartupStats {
   std::uint64_t dependency_stats{}, rejected_manifests{};
   std::uint64_t managed_bytes{};
   // Decoded references versus unique (namespace, file ID) observations during
-  // cold recovery. dependency_stats counts actual dependency StatAt calls;
-  // the initial directory enumeration also stats files independently.
+  // cold recovery. dependency_stats counts the observations taken, one per
+  // distinct file, all read from the one directory enumeration at open.
   std::uint64_t dependency_references{}, distinct_dependency_files{};
 };
 // Host-buffer publication only; caller retains and admits immutable buffers
@@ -323,6 +323,9 @@ enum class DiskPublicationStep {
 struct DiskUseHistory {
   std::uint64_t last_used{}, admitted_bytes{};
   std::optional<std::uint64_t> reused_at;
+  // Wall-clock time of the last store or restore, in seconds since the Unix
+  // epoch; 0 when unknown.
+  std::int64_t used_at_seconds{};
 };
 // Under kSeparate, a span from Tokens or DiskDescription::Tokens is valid
 // until ReleaseTokens for that checkpoint, its retirement or the store's
@@ -406,8 +409,10 @@ public:
       DiskReadStats* observation = nullptr);
   [[nodiscard]] DiskReadPin Pin(CheckpointId, std::uint64_t epoch = 0) const;
   // Advisory use history, independently checksummed and budgeted. Invalid or
-  // absent history returns zero. Writing never waits for a busy store; failure
-  // leaves the checkpoint and its immutable dependencies unchanged.
+  // absent history returns zero, except used_at_seconds: a record without it
+  // gives the manifest's modification time, the publication's. Writing never
+  // waits for a busy store; failure leaves the checkpoint and its immutable
+  // dependencies unchanged.
   [[nodiscard]] DiskUseHistory UseHistory(CheckpointId) const;
   [[nodiscard]] std::uint64_t LastUse(CheckpointId) const;
   [[nodiscard]] bool TryRecordUse(CheckpointId, std::uint64_t);
@@ -421,7 +426,10 @@ public:
   // manifest before releasing any dependency; shared chunks remain referenced.
   bool Retire(CheckpointId);
   [[nodiscard]] DiskRetireResult TryRetire(CheckpointId, std::uint64_t epoch);
-  // Explicitly schedule a worker after complete startup discovery. A run's
+  // Explicitly schedule a worker after complete startup discovery. The first
+  // run after opening removes the orphans the constructor's listing found,
+  // unless a publication or retirement ran first; other runs list every
+  // managed directory. A run's
   // failure is reported by every WaitForReclamation() until the next
   // ReclaimOrphans(), which clears it and schedules a new run; if no wait has
   // reported it, that call reports it instead of scheduling. Destruction

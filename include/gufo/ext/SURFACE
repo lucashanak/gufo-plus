@@ -17,6 +17,7 @@ include/gufo/ext/experimental/arch.hpp
 include/gufo/ext/experimental/audio_generation.hpp
 include/gufo/ext/experimental/cpu_topology.hpp
 include/gufo/ext/experimental/device_error.hpp
+include/gufo/ext/experimental/device_lora.hpp
 include/gufo/ext/experimental/dispatch_telemetry.hpp
 include/gufo/ext/experimental/expert_stream.hpp
 include/gufo/ext/experimental/frame_postprocess.hpp
@@ -30,16 +31,24 @@ include/gufo/ext/experimental/hipblaslt_plan_database.hpp
 include/gufo/ext/experimental/host_allocations.hpp
 include/gufo/ext/experimental/kv_memory.hpp
 include/gufo/ext/experimental/lora_adapter.hpp
+include/gufo/ext/experimental/low_rank.hpp
 include/gufo/ext/experimental/managed_alloc.hpp
 include/gufo/ext/experimental/npu.hpp
 include/gufo/ext/experimental/object_generation.hpp
 include/gufo/ext/experimental/rocblas_gemm.hpp
 include/gufo/ext/experimental/snapshot_transfer.hpp
 include/gufo/ext/experimental/state_memory.hpp
+include/gufo/ext/experimental/steering_device.hpp
+include/gufo/ext/experimental/steering_kernels.hpp
+include/gufo/ext/experimental/storage_medium.hpp
+include/gufo/ext/experimental/text_lora.hpp
+include/gufo/ext/experimental/text_tp.hpp
+include/gufo/ext/experimental/tp_communicator.hpp
 include/gufo/ext/experimental/weight_upload.hpp
 include/gufo/ext/families/qwen/control_tokens/control_tokens.hpp
 include/gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp
 include/gufo/ext/families/qwen/hip_common/rope.hpp
+include/gufo/ext/families/qwen/kernels/ops/attention.hpp
 include/gufo/ext/families/qwen/kernels/ops/token.hpp
 include/gufo/ext/families/qwen/kernels/prefill_quant_gemm.hpp
 include/gufo/ext/families/qwen/models/flash_next/config.hpp
@@ -48,6 +57,7 @@ include/gufo/ext/families/qwen/models/flash_next/ngram.hpp
 include/gufo/ext/families/qwen/models/flash_next/primitives.hpp
 include/gufo/ext/families/qwen/models/flash_next/runner.hpp
 include/gufo/ext/families/qwen/models/flash_next/stages.hpp
+include/gufo/ext/families/qwen/models/flash_next/traits.hpp
 include/gufo/ext/families/qwen/models/flash_next/weight_source.hpp
 include/gufo/ext/families/qwen/models/flash_next/weights.hpp
 include/gufo/ext/families/qwen/npu/qwen3_decoder.hpp
@@ -113,6 +123,7 @@ src/ext/object_generation.hpp
 src/ext/rerank.hpp
 src/ext/text.hpp
 src/ext/text_contracts.hpp
+src/ext/text_tp.hpp
 src/ext/tts.hpp
 src/ext/video.hpp
 src/families/qwen/control_tokens/control_tokens.hpp
@@ -123,6 +134,7 @@ src/families/qwen/hip_common/execution_policy.hpp
 src/families/qwen/hip_common/gemm_route.hpp
 src/families/qwen/hip_common/quant_ops.hpp
 src/families/qwen/hip_common/rope.hpp
+src/families/qwen/kernels/ops/attention.hpp
 src/families/qwen/kernels/ops/gemm.hpp
 src/families/qwen/kernels/ops/token.hpp
 src/families/qwen/kernels/prefill_quant_gemm.hpp
@@ -138,6 +150,8 @@ src/families/qwen/qwen4exp_engine/primitives.hpp
 src/families/qwen/qwen4exp_engine/runner.hpp
 src/families/qwen/qwen4exp_engine/stages.hpp
 src/families/qwen/qwen4exp_engine/weight_source.hpp
+src/families/qwen/qwen4exp_kernels/hc_mix.hpp
+src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp
 src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h
 src/families/qwen/qwen4exp_model/config.hpp
 src/families/qwen/qwen4exp_model/model_traits.hpp
@@ -168,6 +182,7 @@ src/models/qwen38_flash_next/ngram.hpp
 src/models/qwen38_flash_next/primitives.hpp
 src/models/qwen38_flash_next/rope_scaling.hpp
 src/models/qwen38_flash_next/runner.hpp
+src/models/qwen38_flash_next/traits.hpp
 src/platform/crypto/sha256.hpp
 src/platform/npu/bfp_gemm.hpp
 src/platform/npu/host_ops.hpp
@@ -185,6 +200,7 @@ src/platform/os/prefault.hpp
 src/platform/os/process.hpp
 src/platform/os/publish.hpp
 src/platform/os/rocblas_kernels.hpp
+src/platform/os/storage_medium.hpp
 src/runtime/cache/adapter.hpp
 src/runtime/cache/checkpoint.hpp
 src/runtime/cache/completion.hpp
@@ -199,6 +215,10 @@ src/runtime/cache/streaming.hpp
 src/runtime/cache/types.hpp
 src/runtime/constraint/json_constraint.hpp
 src/runtime/constraint/json_schema_lexeme.hpp
+src/runtime/distributed/pair_communicator.hpp
+src/runtime/distributed/tp_all_reduce.hpp
+src/runtime/distributed/tp_communicator.hpp
+src/runtime/distributed/tp_exchange_kernels.hpp
 src/runtime/hip/admission_memory.hpp
 src/runtime/hip/admission_query.hpp
 src/runtime/hip/arch.hpp
@@ -226,6 +246,12 @@ src/runtime/hip/transfer_pool.hpp
 src/runtime/hip/weight_upload.hpp
 src/runtime/logging/logging.hpp
 src/runtime/lora/adapter.hpp
+src/runtime/lora/device_lora.hpp
+src/runtime/lora/lora_leases.hpp
+src/runtime/lora/low_rank.hpp
+src/runtime/lora/steering_device.hpp
+src/runtime/lora/steering_kernels.hpp
+src/runtime/lora/text_adapter.hpp
 src/runtime/mem/account.hpp
 src/runtime/mem/ledger.hpp
 src/runtime/mem/remap_barrier.hpp

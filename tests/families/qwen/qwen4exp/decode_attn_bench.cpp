@@ -2,9 +2,8 @@
 // selections: rows 1..8 at the given depths, 512 four-token blocks per row,
 // neighbouring rows mostly sharing them. Also times the block selection
 // (indexer scores and top-k marks) of the same rows and of a 512-row prefill
-// chunk, each on the decode scorer (as graphs launch it, no live bound) and
-// on the prefill scorer (WMMA tiles). Prints FNV-1a hashes of the attention
-// output, the selection masks and the selection scores.
+// chunk. Prints FNV-1a hashes of the attention output, the selection masks
+// and the selection scores.
 //
 // decode_attn_bench [reps] [depths...]
 #include <hip/hip_fp16.h>
@@ -16,7 +15,6 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -164,30 +162,50 @@ int main(int argc, char** argv) try {
       v = __float2half(static_cast<float>(Next(&s) % 2001) / 1000.0F - 1.0F);
     float* d_iq = Upload(iq);
     __half* d_bk = Upload(bk);
-    float* d_scores =
-        Upload(std::vector<float>(std::size_t{kSelectRows} * wide_blocks));
-    std::uint32_t* d_sel = Upload(
-        std::vector<std::uint32_t>(std::size_t{kSelectRows} * wide_words));
-    for (const auto [rows, prefill] :
-         {std::pair{1u, false}, std::pair{2u, false}, std::pair{4u, false},
-          std::pair{8u, false}, std::pair{1u, true}, std::pair{8u, true},
-          std::pair{32u, true}, std::pair{128u, true},
-          std::pair{kSelectRows, false}, std::pair{kSelectRows, true}}) {
-      const bool wide = rows == kSelectRows;
-      const std::uint32_t row_blocks = wide ? wide_blocks : blocks;
-      const std::uint32_t row_words = wide ? wide_words : mask_words;
+    // A decode graph sizes its rows by the session's whole context (the
+    // default 1M tokens) and replays without the live range.
+    constexpr std::uint32_t kGraphBlocks = (1U << 20) / kRatio;
+    const std::size_t score_floats =
+        std::max(std::size_t{kSelectRows} * wide_blocks,
+                 std::size_t{kMaxRows} * kGraphBlocks + 128);
+    float* d_scores = Upload(std::vector<float>(score_floats));
+    std::uint32_t* d_sel = Upload(std::vector<std::uint32_t>(
+        std::max(std::size_t{kSelectRows} * wide_words,
+                 std::size_t{kMaxRows} * kGraphBlocks / 32)));
+    for (const std::uint32_t pass :
+         {1u, 2u, 4u, 8u, 101u, 102u, 104u, 108u, kSelectRows}) {
+      const bool wide = pass == kSelectRows;
+      const bool graph = pass > 100 && !wide;
+      const std::uint32_t rows = graph ? pass - 100 : pass;
+      const std::uint32_t row_blocks = wide    ? wide_blocks
+                                       : graph ? kGraphBlocks
+                                               : blocks;
+      const std::uint32_t row_words = row_blocks / 32;
       const auto run = [&] {
         q::SelectBlocks(d_iq, d_bk, d_sel, d_scores, rows, d_pos, 0,
-                        kIndexHeads, kIndexDim, kRatio, kSelected, row_words,
+                        kIndexHeads, kIndexDim, kRatio, kSelected,
+                        wide    ? wide_words
+                        : graph ? row_words
+                                : mask_words,
                         row_blocks, nullptr,
-                        wide ? wide_live : (prefill ? (depth + rows) / kRatio : 0),
-                        prefill);
+                        wide    ? wide_live
+                        : graph ? 0
+                                : blocks);
       };
       run();
       CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
-      const std::uint64_t hash = Hash(d_sel, std::size_t{rows} * row_words);
-      const std::uint64_t score_hash =
-          Hash(d_scores, std::size_t{rows} * row_blocks);
+      const std::uint32_t words = wide    ? wide_words
+                                  : graph ? row_words
+                                          : mask_words;
+      // Hash only the live part of each row, comparable across sizings.
+      std::uint64_t hash = 0, score_hash = 0;
+      for (std::uint32_t t = 0; t < rows; ++t) {
+        hash = hash * 31 +
+               Hash(d_sel + std::size_t{t} * words, wide ? words : mask_words);
+        score_hash =
+            score_hash * 31 + Hash(d_scores + std::size_t{t} * row_blocks,
+                                   wide ? row_blocks : blocks);
+      }
       std::vector<float> us(reps);
       for (int i = 0; i < reps; ++i) {
         CheckHip(hipEventRecord(start, nullptr), "hipEventRecord");
@@ -200,9 +218,10 @@ int main(int argc, char** argv) try {
       }
       std::sort(us.begin(), us.end());
       std::printf(
-          "depth %6u rows %3u %s select %8.1f us  hash %016llx  scores "
+          "depth %6u rows %3u%s select %8.1f us  hash %016llx  scores "
           "%016llx\n",
-          depth, rows, prefill ? "prefill" : "decode ", us[reps / 2], static_cast<unsigned long long>(hash),
+          depth, rows, graph ? " graph" : "      ", us[reps / 2],
+          static_cast<unsigned long long>(hash),
           static_cast<unsigned long long>(score_hash));
     }
     for (void* p : {static_cast<void*>(d_iq), static_cast<void*>(d_bk),

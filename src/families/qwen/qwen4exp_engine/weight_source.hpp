@@ -94,7 +94,8 @@ public:
                        std::string* error) = 0;
   virtual std::unique_ptr<::gufo::tokenization::QwenTokenizer> Tokenizer(
       const Config& config, std::string* error) = 0;
-  /// The PLE n-gram table (Config::ple_layer >= 0), read from disk per token.
+  /// The PLE n-gram table (Config::ple_layer >= 0), read from disk per token
+  /// until Model::PlaceNgramTable keeps it resident.
   virtual std::unique_ptr<NgramTable> Ngram(const ModelWeights& weights,
                                             std::string* error) = 0;
   /// File regions TensorRef::shard indexes: the trunk's, or the draft
@@ -114,8 +115,9 @@ public:
     return {};
   }
   /// After the upload: a row-addressable GGUF copy of the output head that
-  /// draft tables copy rows from, when `output` has format_state. Empty
-  /// keeps `output` itself. The source owns that memory.
+  /// draft tables copy rows from and the DFlash2 drafter scores (Q8_0), when
+  /// `output` has format_state. Empty keeps `output` itself. The source owns
+  /// that memory.
   virtual bool DraftHead(const Tensor& output, Tensor* head,
                          std::string* error) {
     (void)output;

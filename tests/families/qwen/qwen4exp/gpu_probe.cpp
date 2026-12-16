@@ -3,17 +3,17 @@
 //
 // gpu_probe --model FIRST_SHARD.gguf --prompt TEXT [--reference]
 //           [--batch T] [--context N] [--yarn-factor F] [--dump logits.bin]
-//           [--logit-rows N] [--nll nll.bin [--top1 top1.bin]]
+//           [--logit-rows N] [--nll nll.bin]
 //           [--kld-base base.kld --kld-out rows.bin]
 // The dump holds the last 64 rows of the final prefill pass, or with
 // --logit-rows the last N rows of every pass in position order. --nll
 // writes each position's negative log likelihood of the next prompt token
-// (float32, tokens - 1 values) and prints the mean; --top1 also writes each
-// position's highest logit's token (int32, lowest id on ties). --kld-base
-// scores the windows of a llama-perplexity --kl-divergence-base file the way
+// (float32, tokens - 1 values) and prints the mean. --kld-base scores the
+// windows of a llama-perplexity --kl-divergence-base file the way
 // llama-perplexity --kl-divergence does (fresh context per window, rows
 // n_ctx/2 .. n_ctx-2) and writes float32 [kl, nll, base nll, same top,
-// p diff] per row to --kld-out; pass --batch and --context >= its n_ctx.
+// p diff] per row to --kld-out; pass --context >= its n_ctx (windows longer
+// than --batch prefill in several passes).
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
@@ -105,8 +105,7 @@ int main(int argc, char** argv) {
   std::string dump_path;
   std::uint32_t every_pass_rows = 0;  ///< --logit-rows: rows kept per pass
   std::string nll_path;
-  std::string top1_path;  ///< --top1: per-position argmax token
-  std::string kld_base;   ///< llama-perplexity --kl-divergence-base file
+  std::string kld_base;  ///< llama-perplexity --kl-divergence-base file
   std::string kld_out;
   std::string mtp_path;
   std::string decode_text;
@@ -221,8 +220,6 @@ int main(int argc, char** argv) {
       every_pass_rows = rows;
     } else if (arg == "--nll") {
       nll_path = next();
-    } else if (arg == "--top1") {
-      top1_path = next();
     } else if (arg == "--kld-base") {
       kld_base = next();
     } else if (arg == "--kld-out") {
@@ -254,10 +251,6 @@ int main(int argc, char** argv) {
         reference || decode || cost_audit || mtp_audit))) {
     std::fprintf(stderr,
                  "--kld-base needs --kld-out and no other probe options\n");
-    return 2;
-  }
-  if (!top1_path.empty() && nll_path.empty()) {
-    std::fprintf(stderr, "--top1 requires --nll\n");
     return 2;
   }
   if (!nll_path.empty() && (every_pass_rows != 0 || !dump_path.empty())) {
@@ -417,7 +410,6 @@ int main(int argc, char** argv) {
     in.read(reinterpret_cast<char*>(&n_chunk), 4);
     if (!in || std::memcmp(magic, "_logits_", 8) != 0 ||
         n_vocab != static_cast<std::int32_t>(c.vocab_size) ||
-        n_ctx > static_cast<std::int32_t>(batch) ||
         n_ctx > static_cast<std::int32_t>(context)) {
       std::fprintf(stderr, "bad kld base (n_ctx %d n_vocab %d vs %u)\n", n_ctx,
                    n_vocab, c.vocab_size);
@@ -446,12 +438,30 @@ int main(int argc, char** argv) {
                                        context, &error);
       const std::int32_t* toks =
           all.data() + static_cast<std::size_t>(k) * n_ctx;
-      if (!s || !executor->Forward(
-                    *s, std::span<const std::int32_t>(toks, n_ctx),
-                    static_cast<std::uint32_t>(n_ctx - first), out.data(),
-                    q::rocm::Executor::ForwardMode::kPrefill, &error, {}, {})) {
+      if (!s) {
         std::fprintf(stderr, "chunk %d failed: %s\n", k, error.c_str());
         return 1;
+      }
+      // Windows longer than --batch prefill in passes of at most --batch
+      // tokens; each pass returns its rows at or past `first`, in order. A
+      // window that fits one pass makes exactly the single call it did.
+      std::vector<float> discard(n_vocab);
+      for (int p0 = 0; p0 < n_ctx; p0 += static_cast<int>(batch)) {
+        const int len = std::min(static_cast<int>(batch), n_ctx - p0);
+        const int from = std::max(first, p0);
+        const int rows = std::max(1, p0 + len - from);
+        float* dst =
+            p0 + len > first
+                ? out.data() + static_cast<std::size_t>(from - first) * n_vocab
+                : discard.data();
+        if (!executor->Forward(
+                *s, std::span<const std::int32_t>(toks + p0, len),
+                static_cast<std::uint32_t>(rows), dst,
+                q::rocm::Executor::ForwardMode::kPrefill, &error, {}, {})) {
+          std::fprintf(stderr, "chunk %d failed at %d: %s\n", k, p0,
+                       error.c_str());
+          return 1;
+        }
       }
       const unsigned workers =
           std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
@@ -557,8 +567,7 @@ int main(int argc, char** argv) {
   }
 
   std::vector<float> gpu_logits;
-  std::vector<float> nll;          ///< --nll: per-position next-token NLL
-  std::vector<std::int32_t> top1;  ///< --top1: per-position argmax token
+  std::vector<float> nll;  ///< --nll: per-position next-token NLL
   std::size_t logit_rows = 0;
   for (std::size_t off = 0; off < tokens.size(); off += batch) {
     const std::size_t n = std::min<std::size_t>(batch, tokens.size() - off);
@@ -581,7 +590,6 @@ int main(int argc, char** argv) {
       // Row i predicts token off + i + 1; rows split across threads.
       const std::size_t scored = last ? n - 1 : n;
       nll.resize(off + scored);
-      top1.resize(off + scored);
       const unsigned workers =
           std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
       std::vector<std::thread> pool;
@@ -589,9 +597,7 @@ int main(int argc, char** argv) {
         pool.emplace_back([&, w] {
           for (std::size_t i = w; i < scored; i += workers) {
             const float* row = out.data() + i * c.vocab_size;
-            const float* best = std::max_element(row, row + c.vocab_size);
-            const float peak = *best;
-            top1[off + i] = static_cast<std::int32_t>(best - row);
+            const float peak = *std::max_element(row, row + c.vocab_size);
             double sum = 0.0;
             for (std::size_t v = 0; v < c.vocab_size; ++v)
               sum += std::exp(static_cast<double>(row[v]) - peak);
@@ -618,26 +624,6 @@ int main(int argc, char** argv) {
     if (!file) {
       std::fprintf(stderr, "cannot write %s\n", nll_path.c_str());
       return 1;
-    }
-    if (!top1_path.empty()) {
-      // Hits: the highest logit is the next prompt token, over all
-      // positions and over the second half of the context.
-      std::size_t hits = 0, late_hits = 0;
-      const std::size_t half = top1.size() / 2;
-      for (std::size_t i = 0; i < top1.size(); ++i) {
-        const bool hit = top1[i] == tokens[i + 1];
-        hits += hit ? 1 : 0;
-        late_hits += hit && i >= half ? 1 : 0;
-      }
-      std::printf("top1 %zu/%zu, second half %zu/%zu\n", hits, top1.size(),
-                  late_hits, top1.size() - half);
-      std::ofstream ids(top1_path, std::ios::binary);
-      ids.write(reinterpret_cast<const char*>(top1.data()),
-                static_cast<std::streamsize>(top1.size() * sizeof(top1[0])));
-      if (!ids) {
-        std::fprintf(stderr, "cannot write %s\n", top1_path.c_str());
-        return 1;
-      }
     }
     const double total = std::accumulate(nll.begin(), nll.end(), 0.0);
     std::printf("nll %zu positions mean %.6f ppl %.4f\n", nll.size(),

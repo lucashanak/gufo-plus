@@ -17,12 +17,14 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "ds41_v41.h"
 #include "model.h"
 #include "native_internal.h"
 #include "prompt_lookup.hpp"
+#include "tp.h"
 #include "v41_dspark.h"
 
 int ds41_sample_argmax(const float* logits, uint32_t vocabulary_size);
@@ -50,6 +52,12 @@ struct ds41_session {
   ds41_session_write_fn before_write = nullptr;
   void* write_data = nullptr;
   ds41_dspark_state* dspark = nullptr;
+  /* A TP2 rank without the pair's drafter: its DSpark cycles verify the
+   * blocks its peer drafts (share_tp_block). */
+  bool tp_dspark = false;
+  /* Its stand-in for the drafter rings, zero, so both ranks' checkpoints
+   * hold the same components. */
+  void* tp_ring = nullptr;
   gufo::models::deepseek_v41_flash::lookup::PromptLookup<int> lookup;
   size_t think_close_pos = std::numeric_limits<size_t>::max();
   size_t think_scan_pos = 0;
@@ -252,6 +260,7 @@ bool flush_other_dirty_logits(ds41_engine* e, ds41_session* const* replacing,
 bool eval(ds41_session* s, const int* tokens, uint32_t n, char* error,
           size_t capacity, uint32_t prompt_end = 0, int32_t* argmax = nullptr,
           bool defer_logits = false) {
+  ds41_decoder_clear_lora_nonfinite(s->decoder);
   if ((int)(s->tokens.size() + n) >= s->context) {
     set_error(error, capacity, "context is full");
     return false;
@@ -275,7 +284,10 @@ bool eval(ds41_session* s, const int* tokens, uint32_t n, char* error,
           : ds41_decoder_eval(s->decoder, tokens, n, s->logits.data(), 1,
                               nullptr, nullptr);
   if (rc != 0) {
-    set_error(error, capacity, "ROCm evaluation failed");
+    set_error(error, capacity,
+              ds41_decoder_lora_nonfinite(s->decoder)
+                  ? "adapted target produced nonfinite logits"
+                  : "ROCm evaluation failed");
     s->valid = false;
     return false;
   }
@@ -316,9 +328,16 @@ int ds41_session_create(ds41_session** out, ds41_engine* engine,
   s->engine = engine;
   s->context = context_size;
   s->decoder = ds41_decoder_create(engine, (uint32_t)context_size);
-  if (s->decoder && use_dspark)
+  s->tp_dspark = use_dspark && !engine->dspark && ds41_engine_tp_drafts(engine);
+  if (s->decoder && use_dspark && !s->tp_dspark)
     s->dspark = ds41_dspark_state_create(engine, s->decoder);
-  if (!s->decoder || (use_dspark && !s->dspark)) {
+  if (s->tp_dspark &&
+      (hipMalloc(&s->tp_ring, ds41_dspark_ring_bytes()) != hipSuccess ||
+       hipMemset(s->tp_ring, 0, ds41_dspark_ring_bytes()) != hipSuccess)) {
+    (void)hipGetLastError();
+    s->tp_dspark = false;
+  }
+  if (!s->decoder || (use_dspark && !s->dspark && !s->tp_dspark)) {
     ds41_decoder_destroy(s->decoder);
     delete s;
     return 1;
@@ -340,6 +359,8 @@ void ds41_session_free(ds41_session* s) {
     return;
   untrack_dirty_logits(s);
   ds41_dspark_state_destroy(s->dspark);
+  if (s->tp_ring)
+    (void)hipFree(s->tp_ring);
   ds41_decoder_destroy(s->decoder);
   if (s->spec_pinned)
     (void)hipHostUnregister(s->spec_logits.data());
@@ -347,16 +368,25 @@ void ds41_session_free(ds41_session* s) {
 }
 
 bool ds41_session_dspark_enabled(const ds41_session* s) {
-  return s && s->dspark;
+  return s && (s->dspark || s->tp_dspark);
 }
 
 void* ds41_session_dspark_ring(ds41_session* s, uint64_t* bytes) {
   *bytes = 0;
+  if (s && s->tp_ring) {
+    *bytes = ds41_dspark_ring_bytes();
+    return s->tp_ring;
+  }
   return s && s->dspark ? ds41_dspark_state_ring(s->dspark, bytes) : nullptr;
 }
 
 int ds41_session_dspark_range(const ds41_session* s, uint32_t* start,
                               uint32_t* end) {
+  if (s && s->tp_ring) {
+    *start = 0;
+    *end = (uint32_t)s->tokens.size();
+    return 0;
+  }
   if (!s || !s->dspark)
     return 1;
   ds41_dspark_state_range(s->dspark, start, end);
@@ -365,6 +395,8 @@ int ds41_session_dspark_range(const ds41_session* s, uint32_t* start,
 
 int ds41_session_dspark_set_range(ds41_session* s, uint32_t start,
                                   uint32_t end) {
+  if (s && s->tp_ring)
+    return s->valid && start <= end && end == s->tokens.size() ? 0 : 1;
   return s && s->dspark && s->valid && end == s->tokens.size() &&
                  ds41_dspark_state_set_range(s->dspark, start, end)
              ? 0
@@ -375,6 +407,8 @@ int ds41_session_sync(ds41_session* s, const ds41_tokens* prompt,
                       int prompt_end, char* error, size_t capacity,
                       const ds41_image_span* images, size_t n_images,
                       const int* after, size_t n_after) {
+  if (s)
+    ds41_decoder_clear_lora_nonfinite(s->decoder);
   if (prompt && prompt_end == 0)
     prompt_end = prompt->len;
   if (!s || !prompt || !prompt->v || prompt->len <= 0 ||
@@ -482,6 +516,8 @@ int ds41_session_sample(const ds41_session* s, float temperature, int top_k,
 
 int ds41_session_eval(ds41_session* s, int token, char* error,
                       size_t capacity) {
+  if (s)
+    ds41_decoder_clear_lora_nonfinite(s->decoder);
   if (!s || token < 0 || token >= (int)vocab(s)) {
     set_error(error, capacity, "invalid token");
     return 1;
@@ -692,7 +728,11 @@ float ms(std::chrono::steady_clock::time_point a,
 
 int prepare(Cycle& c, char* error, size_t capacity) {
   const ds41_session_dspark_batch_item& item = *c.item;
+  if (item.nonfinite)
+    *item.nonfinite = false;
   ds41_session* s = item.session;
+  if (s)
+    ds41_decoder_clear_lora_nonfinite(s->decoder);
   const ds41_dspark_sampler* sampler = item.sampler;
   if (!s || !s->valid || !item.emitted || item.emitted_cap < 1 ||
       !item.n_emitted ||
@@ -708,8 +748,10 @@ int prepare(Cycle& c, char* error, size_t capacity) {
   }
   const uint32_t n_vocab = vocab(s);
   // Device-drawn proposals retain q for exact p/q verification.
-  c.stochastic =
-      sampler && sampler->verify && sampler->draws && sampler->retain;
+  /* A TP2 pair drafts greedy blocks: the rank without the drafter has no
+   * proposal distributions to verify sampled drafts against. */
+  c.stochastic = !s->engine->tp && sampler && sampler->verify &&
+                 sampler->draws && sampler->retain;
   int* out = item.emitted;
   const auto emit = [&](int token) { out[(*item.n_emitted)++] = token; };
   c.done = true;
@@ -807,7 +849,7 @@ ds41_dspark_draft_request draft_request(Cycle& c) {
   r.anchor = c.block[0];
   r.drafts = c.block + 1;
   r.count = c.tail;
-  r.sampler = c.item->sampler;
+  r.sampler = c.stochastic ? c.item->sampler : nullptr;
   r.top = c.top;
   r.confidence = c.learned ? c.confidence : nullptr;
   return r;
@@ -863,9 +905,47 @@ void finish_draft(Cycle& c, bool drafted) {
   c.m = c.tail + 1;
 }
 
+/* A TP2 cycle without a prompt copy: the drafting rank's block (its draft
+ * width, possibly none, and drafts) replaces the other rank's plain step, so
+ * both verify the same rows. The ranks agree on everything before the draft:
+ * the anchor, the copy and the room come from the state both hold. */
+bool share_tp_block(Cycle& c, char* error, size_t capacity) {
+  ds41_session* s = c.item->session;
+  ds41_tp* tp = s->engine->tp;
+  if (!tp || c.done || c.copied != 0 || (!s->dspark && !s->tp_dspark))
+    return true;
+  int32_t own[1 + DS41_DSPARK_BLOCK] = {}, peer[1 + DS41_DSPARK_BLOCK] = {};
+  own[0] = (int32_t)c.tail;
+  for (uint32_t i = 0; i < c.tail && i < DS41_DSPARK_BLOCK; i++)
+    own[1 + i] = c.block[1 + i];
+  std::string transfer_error;
+  if (!tp->communicator->TransferBulk(own, sizeof own, false, peer, sizeof peer,
+                                      false, nullptr, &transfer_error)) {
+    set_error(error, capacity,
+              ("DSpark TP block transfer failed: " + transfer_error).c_str());
+    s->valid = false;
+    return false;
+  }
+  if (s->dspark)
+    return true;
+  const uint32_t tail = (uint32_t)peer[0];
+  if (tail > DS41_DSPARK_BLOCK || tail > c.cap ||
+      (int)(c.first + tail + 2) > s->context) {
+    set_error(error, capacity, "DSpark TP block is out of range");
+    s->valid = false;
+    return false;
+  }
+  c.tail = tail;
+  for (uint32_t i = 0; i < tail; i++)
+    c.block[1 + i] = peer[1 + i];
+  c.m = tail + 1;
+  return true;
+}
+
 /* Evaluates one cycle's block on its own. */
 int evaluate(Cycle& c, char* error, size_t capacity) {
   ds41_session* s = c.item->session;
+  ds41_decoder_clear_lora_nonfinite(s->decoder);
   if (c.m == 1) {
     if (!eval(s, c.block, 1, error, capacity, 0, c.argmax, true))
       return 1;
@@ -880,7 +960,10 @@ int evaluate(Cycle& c, char* error, size_t capacity) {
     s->before_write(s->write_data, c.first, c.first + c.m);
   if (ds41_decoder_eval_speculative(s->decoder, c.block, c.m, nullptr,
                                     c.argmax) != 0) {
-    set_error(error, capacity, "DSpark verification failed");
+    set_error(error, capacity,
+              ds41_decoder_lora_nonfinite(s->decoder)
+                  ? "adapted target produced nonfinite logits"
+                  : "DSpark verification failed");
     s->valid = false;
     return 1;
   }
@@ -933,6 +1016,13 @@ int evaluate_joint(Cycle* const* cycles, uint32_t count, char* error,
     }
     return 1;
   }
+  if (rc == 3) {
+    /* The evaluation overwrote the deferred logits; each session's own
+     * evaluation replaces them. */
+    for (uint32_t i = 0; i < count; i++)
+      untrack_dirty_logits(sessions[i]);
+    return 2;
+  }
   for (uint32_t i = 0; i < count && rc == 0; i++) {
     untrack_dirty_logits(sessions[i]);
     cycles[i]->speculative = true;
@@ -941,7 +1031,8 @@ int evaluate_joint(Cycle* const* cycles, uint32_t count, char* error,
   return rc;
 }
 
-int finish(Cycle& c, char* error, size_t capacity) {
+int finish(Cycle& c, char* error, size_t capacity,
+           ds41_dspark_inject_item* defer_inject = nullptr) {
   const ds41_session_dspark_batch_item& item = *c.item;
   ds41_session* s = item.session;
   const ds41_dspark_sampler* sampler = item.sampler;
@@ -1025,10 +1116,14 @@ int finish(Cycle& c, char* error, size_t capacity) {
     } else {
       track_dirty_logits(s, accepted - 1);
     }
-    if (s->dspark && !ds41_dspark_inject(s->dspark, c.first, accepted)) {
-      set_error(error, capacity, "DSpark feature injection failed");
-      s->valid = false;
-      return 1;
+    if (s->dspark) {
+      if (defer_inject) {
+        *defer_inject = {s->dspark, c.first, accepted};
+      } else if (!ds41_dspark_inject(s->dspark, c.first, accepted)) {
+        set_error(error, capacity, "DSpark feature injection failed");
+        s->valid = false;
+        return 1;
+      }
     }
   }
   /* The token after a fully accepted block (or a plain step): the last row. */
@@ -1122,6 +1217,14 @@ int finish(Cycle& c, char* error, size_t capacity) {
           1.0f,
           p.verify_ms[w] *
               (1.0f + (w == c.tail ? kPolicyRate : kPolicyShift) * ratio));
+    /* Verifying the drafts evaluates more rows than a plain step, so it
+     * bounds one from above. A session that drafts takes no plain steps to
+     * correct a plain-step time measured on a colder cache, and the floor
+     * below holds every width above it: without this bound a stale plain
+     * step kept drafts that verified nothing looking profitable. */
+    const float measured = ms(c.t1, t2);
+    if (measured < p.verify_ms[0])
+      ema(p.verify_ms[0], measured);
     for (uint32_t w = 1; w <= DS41_DSPARK_BLOCK; w++)
       p.verify_ms[w] = std::max(p.verify_ms[w], p.verify_ms[w - 1] + 8.0f);
   }
@@ -1181,6 +1284,9 @@ int ds41_sessions_dspark_step_batch(const ds41_session_dspark_batch_item* items,
     for (uint32_t j = 0; j < n; j++)
       finish_draft(*drafting[i + j], ok && requests[j].drafted);
   }
+  for (Cycle& c : cycles)
+    if (!share_tp_block(c, error, capacity))
+      return 1;
   Cycle* group[DS41_DECODER_MAX_JOINT];
   uint32_t grouped = 0, rows = 0;
   const auto flush = [&]() {
@@ -1192,18 +1298,37 @@ int ds41_sessions_dspark_step_batch(const ds41_session_dspark_batch_item* items,
       return false;
     }
     if (rc == 0) {
-      for (uint32_t i = 0; i < grouped; i++)
-        if (finish(*group[i], error, capacity) != 0) {
+      ds41_dspark_inject_item injects[DS41_DECODER_MAX_JOINT];
+      uint32_t n_inject = 0;
+      for (uint32_t i = 0; i < grouped; i++) {
+        ds41_dspark_inject_item item{};
+        if (finish(*group[i], error, capacity, &item) != 0) {
           grouped = rows = 0;
           return false;
         }
+        if (item.state && item.rows > 0)
+          injects[n_inject++] = item;
+      }
+      if (n_inject > 0 && !ds41_dspark_inject_batch(injects, n_inject)) {
+        set_error(error, capacity, "DSpark batched feature injection failed");
+        grouped = rows = 0;
+        return false;
+      }
     } else {
-      for (uint32_t i = 0; i < grouped; i++)
-        if (evaluate(*group[i], error, capacity) != 0 ||
-            finish(*group[i], error, capacity) != 0) {
+      for (uint32_t i = 0; i < grouped; i++) {
+        const ds41_session_dspark_batch_item& item = *group[i]->item;
+        const bool evaluated = evaluate(*group[i], error, capacity) == 0;
+        if (!evaluated && item.nonfinite &&
+            ds41_decoder_lora_nonfinite(item.session->decoder)) {
+          *item.nonfinite = true;
+          *item.n_emitted = 0;
+          continue;
+        }
+        if (!evaluated || finish(*group[i], error, capacity) != 0) {
           grouped = rows = 0;
           return false;
         }
+      }
     }
     grouped = rows = 0;
     return true;
@@ -1222,6 +1347,8 @@ int ds41_sessions_dspark_step_batch(const ds41_session_dspark_batch_item* items,
 }
 
 int ds41_session_flush(ds41_session* s, char* error, size_t capacity) {
+  if (s)
+    ds41_decoder_clear_lora_nonfinite(s->decoder);
   if (!s || !s->valid) {
     set_error(error, capacity, "no evaluated state to continue");
     return 1;
@@ -1372,6 +1499,7 @@ void ds41_session_set_cancel(ds41_session* s, ds41_session_cancel_fn callback,
 void ds41_session_invalidate(ds41_session* s) {
   if (!s)
     return;
+  ds41_decoder_clear_lora_nonfinite(s->decoder);
   s->valid = false;
   untrack_dirty_logits(s);
   s->tokens.clear();

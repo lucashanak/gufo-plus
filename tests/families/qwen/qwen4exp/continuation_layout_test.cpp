@@ -51,11 +51,9 @@ void Reject(F&& f) {
 void Check(bool mtp) {
   const auto c = ProductionGeometry();
   const qfn::ContinuationLayout layout(c, mtp, 100000, 8);
-  // 36 linear layers: convolution history, recurrent state and 31 pending
-  // recurrent rows of (16 + 48) * 128 + 2 * 48 floats each.
-  Require(layout.Components().size() == (mtp ? 166 : 160),
+  Require(layout.Components().size() == (mtp ? 130 : 124),
           "state inventory omitted a component");
-  Require(layout.PrivateBytes() == (mtp ? 170029728 : 168612512),
+  Require(layout.PrivateBytes() == (mtp ? 133032096 : 131614880),
           "private byte claim differs from independent geometry");
   Require(layout.RawCapacity() == 2048, "raw ring reserve is not bounded");
   for (const auto target : {32768U, 100000U}) {
@@ -117,7 +115,7 @@ void CheckExtendedContext(bool mtp) {
     const qfn::ContinuationLayout layout(scaled, mtp, context, 8);
     Require(scaled.context_length == 262144,
             "continuation scaling rewrote the native context");
-    Require(layout.Components().size() == (mtp ? 166 : 160),
+    Require(layout.Components().size() == (mtp ? 130 : 124),
             "extended context changed the state inventory");
     Require(layout.RawCapacity() == 2048,
             "extended context inflated the bounded raw ring");
@@ -199,6 +197,35 @@ int main() {
       CheckBacking(mtp, 133760, 1, 8ULL << 30, 8, 2 * 100000);
     }
     const auto c = ProductionGeometry();
+    // Under TP=2 each rank caches its half of every trunk GDN and attention
+    // block, as its device model keeps them; the MTP block stays whole.
+    {
+      const qfn::ContinuationLayout whole(c, true, 100000, 8);
+      const qfn::ContinuationLayout half(c, true, 100000, 8, 0, 2);
+      Require(half.Components().size() == whole.Components().size(),
+              "a TP rank caches the same components");
+      std::size_t halved = 0;
+      for (std::size_t i = 0; i < whole.Components().size(); ++i) {
+        const auto& a = whole.Components()[i];
+        const auto& b = half.Components()[i];
+        const bool split = a.part == qfn::ContinuationPart::kConvolution ||
+                           a.part == qfn::ContinuationPart::kRecurrent ||
+                           a.part == qfn::ContinuationPart::kKey ||
+                           a.part == qfn::ContinuationPart::kValue;
+        const auto divisor = split ? 2U : 1U;
+        Require(
+            b.part == a.part &&
+                b.descriptor.row_bytes * divisor == a.descriptor.row_bytes &&
+                b.descriptor.state_bytes * divisor == a.descriptor.state_bytes,
+            "a TP rank caches its share of the split trunk blocks only");
+        halved += split;
+      }
+      Require(halved == 2 * 36 + 2 * 12, "every trunk mixer block is halved");
+      Reject(
+          [&] { qfn::ContinuationLayout layout(c, false, 100000, 8, 0, 0); });
+      Reject(
+          [&] { qfn::ContinuationLayout layout(c, false, 100000, 8, 0, 3); });
+    }
     Reject([&] { qfn::ContinuationLayout layout(c, false, 0, 8); });
     Reject([&] { qfn::ContinuationLayout layout(c, true, 100000, 0); });
     auto bad = c;

@@ -140,6 +140,15 @@ public:
   [[nodiscard]] bool bf16_prefill_residual() const noexcept override {
     return true;
   }
+  // Qualified with built-in MTP and DFlash2 in
+  // tests/families/qwen/qwen4exp/text_lora_test.cpp.
+  [[nodiscard]] qwen4exp::LoraSites TextLoraSites() const noexcept override {
+    return {.mixer_in = true,
+            .mixer_out = true,
+            .shared_gate_up = true,
+            .shared_down = true,
+            .routed_down = true};
+  }
 };
 
 }  // namespace

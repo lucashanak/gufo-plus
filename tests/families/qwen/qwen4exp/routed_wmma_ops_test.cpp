@@ -1182,8 +1182,8 @@ void CheckQ6KHeadWmma() {
   for (int t = 0; t < tokens; ++t) {
     const void* xt = q8 + qwen4exp_mmq_q8_1_bytes(t, cols);
     if (qwen4exp_mmq_q6_K_head_wmma_preq(
-            dw, xt, single + static_cast<std::size_t>(t) * rows, rows, 1,
-            cols, nullptr) ||
+            dw, xt, single + static_cast<std::size_t>(t) * rows, rows, 1, cols,
+            nullptr) ||
         qwen4exp_mmq_q6_K_dense_vec_preq(
             dw, xt, dp4a + static_cast<std::size_t>(t) * rows, rows, 1, cols,
             nullptr))
@@ -1203,8 +1203,7 @@ void CheckQ6KHeadWmma() {
     worst = std::max(worst, diff);
   }
   for (const int n : {2, 7, 8, 9, 15, 16, 17, 20, 24, 31, 32}) {
-    if (qwen4exp_mmq_q6_K_head_wmma_preq(dw, dq, batch, rows, n, cols,
-                                         nullptr))
+    if (qwen4exp_mmq_q6_K_head_wmma_preq(dw, dq, batch, rows, n, cols, nullptr))
       throw std::runtime_error("multi-input WMMA head launch failed");
     const auto out = Download(batch, count);
     if (std::memcmp(reference.data(), out.data(),
@@ -1886,6 +1885,33 @@ int main() {
     ok = Ok(Run(q::WeightType::kQ8_0, 3000, 1, 64, 2560, 640, 0x16160004U,
                 16)) &&
          ok;
+    // Q8_0 gate/up view (the Q8 model): separate projections on both tiles.
+    for (const std::uint32_t tile : {48U, 16U}) {
+      ok = Ok(Run(q::WeightType::kQ8_0, 300, 10, 64, 640, 2560, 0x08080001U,
+                  tile)) &&
+           ok;
+    }
+    // A TP2 rank's share of every expert: gate/up keep 320 of 640 output rows
+    // (a half-filled final 128-row tile), down keeps 320 of 640 inputs.
+    for (const std::uint32_t tile : {48U, 16U}) {
+      ok = Ok(Run(q::WeightType::kQ4_K, 300, 10, 64, 320, 2560, 0x32000001U,
+                  tile)) &&
+           ok;
+      ok = Ok(Run(q::WeightType::kQ5_K, 300, 10, 64, 320, 2560, 0x32000002U,
+                  tile)) &&
+           ok;
+      ok = Ok(Run(q::WeightType::kQ8_0, 300, 10, 64, 320, 2560, 0x32000005U,
+                  tile)) &&
+           ok;
+    }
+    for (const std::uint32_t tile : {128U, 16U}) {
+      ok = Ok(Run(q::WeightType::kQ5_1, 3000, 1, 64, 2560, 320, 0x32000003U,
+                  tile)) &&
+           ok;
+      ok = Ok(Run(q::WeightType::kQ8_0, 3000, 1, 64, 2560, 320, 0x32000004U,
+                  tile)) &&
+           ok;
+    }
     return ok ? 0 : 1;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
