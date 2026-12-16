@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "src/models/qwen38_flash_next/ngram_remainder.hpp"
 #include "src/platform/os/fs.hpp"
 #include "tests/support/temporary_directory.hpp"

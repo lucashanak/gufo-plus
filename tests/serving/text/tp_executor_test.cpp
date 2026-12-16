@@ -1135,8 +1135,13 @@ std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
                multi_token_decode, batched_multi_token_decode,
                batched_multi_token_decode_max_width, prefix_reuse,
                in_pass_checkpoint, partial_prefill_retention, prefill_rollback,
-               prefill_alignment, max_in_pass_checkpoints,
-               constrained_multi_token_decode] = capabilities;
+               active_prefill_tokens, prefill_alignment,
+               max_in_pass_checkpoints, constrained_multi_token_decode,
+               request_drafters] = capabilities;
+  // Fork fields TP2 does not serve: the SRTF prefill size and per-request
+  // drafters stay at their defaults on a pair.
+  (void)active_prefill_tokens;
+  (void)request_drafters;
   return {{"supports_vision", supports_vision},
           {"incremental_prefill", incremental_prefill},
           {"final_token_advance_required", final_token_advance_required},

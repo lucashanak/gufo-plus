@@ -94,6 +94,8 @@ bool IsKvExhausted(const std::exception_ptr& failure) noexcept {
   } catch (...) {
   }
   return false;
+}
+
 /// Adds the timed prefill and decode work in `result` since the last call to
 /// the request's session series and to the copies `/slots` reads. By the end
 /// of a successful or cancelled request the series hold the prefill_ms and

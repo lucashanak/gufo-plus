@@ -654,9 +654,10 @@ __launch_bounds__(ShareKv ? 6 * Lanes : 32) __global__
              (head_dim + 2);
   pos += blockIdx.y;
 
-  const std::uint32_t head = blockIdx.x;
+  constexpr std::uint32_t heads_per_block = ShareKv ? 6 : 1;
+  const std::uint32_t head = blockIdx.x * heads_per_block + threadIdx.x / Lanes;
   const std::uint32_t split = blockIdx.z;
-  const std::uint32_t lane = threadIdx.x;
+  const std::uint32_t lane = threadIdx.x % Lanes;
   if (head >= num_heads || split >= split_count) {
     return;
   }
@@ -676,10 +677,11 @@ __launch_bounds__(ShareKv ? 6 * Lanes : 32) __global__
 
   Head state;
   state.LoadQuery(query, lane);
-  for (std::size_t position = partition_begin; position < partition_end;
-       ++position) {
-    const std::size_t offset = cache_head_offset + position * kv_width;
-    float score = state.Partial(k_cache + offset, lane);
+  const auto accumulate = [&](const __half* key, const __half* value) {
+    // Shuffle tree over this head's lanes. With two 16-lane heads per wave,
+    // Partial already summed the original offset-16 pair, so the tree
+    // continues from that stage down.
+    float score = state.Partial(key, lane);
 #pragma unroll
     for (int offset = Lanes / 2; offset > 0; offset /= 2) {
       score += __shfl_down(score, offset, Lanes);
@@ -736,7 +738,6 @@ __launch_bounds__(ShareKv ? 6 * Lanes : 32) __global__
       const std::size_t offset = cache_head_offset + position * kv_width;
       accumulate(k_cache + offset, v_cache + offset);
     }
-    state.Accumulate(__shfl(score, 0, 32) * scale, v_cache + offset, lane);
   }
   state.Store(scratch, num_heads, head, split, lane);
 }
