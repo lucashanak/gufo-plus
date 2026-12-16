@@ -111,7 +111,8 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
   if (synchronize && relaxed && !graph)
     return Check(hipEventRecord(pass_done_, stream_), "pass event",
                  error_msg) &&
-           WaitAsleep(pass_done_, "forward", error_msg);
+           WaitAsleep(pass_done_, "forward", error_msg) &&
+           (!options_.reduce_status || options_.reduce_status(error_msg));
   return !synchronize || Drained("forward", error_msg);
 }
 
