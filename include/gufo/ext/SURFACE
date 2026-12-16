@@ -57,7 +57,6 @@ include/gufo/ext/families/qwen/models/flash_next/ngram.hpp
 include/gufo/ext/families/qwen/models/flash_next/primitives.hpp
 include/gufo/ext/families/qwen/models/flash_next/runner.hpp
 include/gufo/ext/families/qwen/models/flash_next/stages.hpp
-include/gufo/ext/families/qwen/models/flash_next/traits.hpp
 include/gufo/ext/families/qwen/models/flash_next/weight_source.hpp
 include/gufo/ext/families/qwen/models/flash_next/weights.hpp
 include/gufo/ext/families/qwen/npu/qwen3_decoder.hpp
@@ -182,7 +181,6 @@ src/models/qwen38_flash_next/ngram.hpp
 src/models/qwen38_flash_next/primitives.hpp
 src/models/qwen38_flash_next/rope_scaling.hpp
 src/models/qwen38_flash_next/runner.hpp
-src/models/qwen38_flash_next/traits.hpp
 src/platform/crypto/sha256.hpp
 src/platform/npu/bfp_gemm.hpp
 src/platform/npu/host_ops.hpp

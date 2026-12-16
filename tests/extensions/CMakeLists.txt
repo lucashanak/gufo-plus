@@ -56,7 +56,7 @@ if(NOT GUFO_EXTENSION_FIXTURE)
   if(TARGET gufo_qwen38_flash_next_hip)
     # One translation unit per public header, so each compiles on its own.
     set(flash_next_header_tus)
-    foreach(header config model ngram primitives runner stages traits weight_source
+    foreach(header config model ngram primitives runner stages weight_source
         weights)
       set(tu "${CMAKE_CURRENT_BINARY_DIR}/qwen_flash_next_public_${header}.cpp")
       file(CONFIGURE OUTPUT "${tu}" CONTENT
